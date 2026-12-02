@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FedSim Studio – First test: FedAvg on MNIST</title>
+  <link rel="icon" href="data:,">
+  <!-- TensorFlow.js and its WebGPU backend, loaded from a public CDN (no install needed) -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgpu@4.22.0/dist/tf-backend-webgpu.min.js"></script>
+  <style>
+    :root { --ink:#1d2433; --muted:#5b6475; --line:#d9dde5; --bg:#f6f7f9; --accent:#2f6fde; --ok:#1e8a4c; --bad:#c23b3b; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
+    header { padding:18px 24px; background:#fff; border-bottom:1px solid var(--line); }
+    header h1 { margin:0; font-size:20px; }
+    header p { margin:4px 0 0; color:var(--muted); }
+    main { display:grid; grid-template-columns: 300px 1fr; gap:16px; padding:16px 24px; max-width:1300px; }
+    @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+    section { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+    h2 { font-size:15px; margin:0 0 10px; }
+    label { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:7px 0; font-size:14px; }
+    input, select { width:120px; padding:4px 6px; font:inherit; border:1px solid var(--line); border-radius:6px; }
+    .buttons { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    button { font:inherit; padding:7px 14px; border-radius:7px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+    button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .hint { color:var(--muted); font-size:13px; margin:6px 0 0; }
+    #status { font-weight:600; }
+    .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
+    @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } }
+    canvas { width:100%; height:auto; display:block; }
+    table { width:100%; border-collapse:collapse; font-size:13.5px; }
+    th, td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line); }
+    #log { font:12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; background:#fafbfc; border:1px solid var(--line); border-radius:6px; padding:8px; height:170px; overflow:auto; white-space:pre-wrap; }
+    .swatch { display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:6px; vertical-align:-1px; }
+    a { color:var(--accent); }
+  </style>
+</head>
+<body>
+<header>
+  <h1>FedSim Studio — First test: federated learning (FedAvg) in your browser</h1>
+  <p>Each simulated client trains on its own data; only model weights are averaged by the server. Nothing is uploaded — everything runs on this computer. <a href="tests.html">Run the self-tests</a></p>
+</header>
+
+<main>
+  <div>
+    <section aria-labelledby="setup-h">
+      <h2 id="setup-h">Experiment setup</h2>
+      <label>Dataset
+        <select id="dataset">
+          <option value="mnist">MNIST (download)</option>
+          <option value="synthetic">Synthetic (offline)</option>
+        </select>
+      </label>
+      <label>Training samples <input id="trainSize" type="number" min="1000" max="55000" step="1000" value="10000"></label>
+      <label>Model
+        <select id="model">
+          <option value="mlp">MLP (fast)</option>
+          <option value="cnn">Small CNN</option>
+        </select>
+      </label>
+      <label>Clients <input id="numClients" type="number" min="2" max="50" value="10"></label>
+      <label>Data split
+        <select id="partition">
+          <option value="iid">IID</option>
+          <option value="dirichlet">Non-IID (Dirichlet)</option>
+        </select>
+      </label>
+      <label>Dirichlet α <input id="alpha" type="number" min="0.01" max="100" step="0.05" value="0.1"></label>
+      <p class="hint">Small α (e.g. 0.1) = each client sees only a few digits.</p>
+      <label>Clients per round (fraction) <input id="fraction" type="number" min="0.1" max="1" step="0.1" value="1"></label>
+      <label>Rounds <input id="rounds" type="number" min="1" max="200" value="10"></label>
+      <label>Local epochs <input id="epochs" type="number" min="1" max="20" value="1"></label>
+      <label>Batch size <input id="batch" type="number" min="8" max="512" value="32"></label>
+      <label>Learning rate <input id="lr" type="number" min="0.001" max="1" step="0.01" value="0.1"></label>
+      <label>Random seed <input id="seed" type="number" value="42"></label>
+      <label>Compute backend
+        <select id="backend">
+          <option value="auto">Auto (best available)</option>
+          <option value="webgpu">WebGPU</option>
+          <option value="webgl">WebGL</option>
+          <option value="cpu">CPU (slow)</option>
+        </select>
+      </label>
+      <div class="buttons">
+        <button id="runBtn" class="primary">Run</button>
+        <button id="stopBtn" disabled>Stop</button>
+        <button id="clearBtn">Clear results</button>
+      </div>
+      <p class="hint">Tip for class: run once with IID, then again with Non-IID α = 0.1, and compare the curves.</p>
+    </section>
+  </div>
+
+  <div style="display:grid; gap:16px; align-content:start;">
+    <section aria-live="polite">
+      <h2>Status</h2>
+      <div id="status">Ready. Choose settings and press Run.</div>
+    </section>
+
+    <div class="grid2">
+      <section>
+        <h2>Global model accuracy per round</h2>
+        <canvas id="chart" width="640" height="360" role="img" aria-label="Line chart of test accuracy per round for each run"></canvas>
+        <div id="legend" class="hint"></div>
+      </section>
+      <section>
+        <h2>Which digits (0–9) each client holds</h2>
+        <canvas id="heatmap" width="640" height="360" role="img" aria-label="Heatmap of sample counts per client and digit"></canvas>
+        <p class="hint" id="hetero">Heterogeneity score: — (0 = IID, 1 = completely separate)</p>
+      </section>
+    </div>
+
+    <section>
+      <h2>Runs</h2>
+      <table>
+        <thead><tr><th>Run</th><th>Settings</th><th>Final accuracy</th><th>Seconds per round</th><th>Backend</th></tr></thead>
+        <tbody id="runsBody"></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Log</h2>
+      <div id="log"></div>
+    </section>
+  </div>
+</main>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
