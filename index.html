@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FedSim Studio v0.2 – How a federated round works</title>
+  <title>FedSim Studio v0.3 – Attack Lab</title>
   <link rel="icon" href="data:,">
   <!-- TensorFlow.js and its WebGPU backend, loaded from a public CDN (no install needed) -->
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
@@ -44,13 +44,14 @@
     .bars { display:grid; grid-template-columns: 18px 1fr 44px; gap:3px 8px; align-items:center; font-size:13px; margin:8px 0 12px; }
     .bar { height:12px; background:#2f6fde; border-radius:3px; }
     #flow g[role=button]:focus:not(:focus-visible) { outline: none; }
+    .badge { display:inline-block; background:#fbe9e9; color:#a32424; border:1px solid #f0b8b8; border-radius:10px; padding:1px 8px; font-size:12.5px; font-weight:600; margin-left:6px; }
     .inspect-num { color:var(--ink); font-weight:600; }
   </style>
 </head>
 <body>
 <header>
-  <h1>FedSim Studio v0.2 — How a federated round works</h1>
-  <p>Watch each step of federated learning, compare FedAvg, FedProx and centralized training, and inspect any client. Everything runs on this computer. <a href="tests.html">Run the self-tests</a></p>
+  <h1>FedSim Studio v0.3 — Attack Lab</h1>
+  <p>Poison a federation, watch the global model break, then switch on a defense and see which attackers it catches. All attacks are simulated on this computer, against simulated clients only. <a href="tests.html">Run the self-tests</a></p>
 </header>
 
 <main>
@@ -117,6 +118,41 @@
       </div>
       <p class="hint">Lab 2: set Non-IID α = 0.1 and Local epochs = 5. Run FedAvg, then FedProx μ = 0.1, then FedProx μ = 1, then Centralized. Compare accuracy and client drift.</p>
     </section>
+
+    <section aria-labelledby="attack-h" style="margin-top:16px">
+      <h2 id="attack-h">Attack Lab</h2>
+      <label>Attack
+        <select id="attack">
+          <option value="none">No attack</option>
+          <option value="labelflip">Label flipping</option>
+          <option value="backdoor">Backdoor (pixel trigger)</option>
+          <option value="signflip">Sign flipping</option>
+          <option value="gaussian">Random noise</option>
+        </select>
+      </label>
+      <p class="hint" id="attackHint">No attackers: every client is honest.</p>
+      <label class="atk-any">Attackers (fraction) <input id="attackFrac" type="number" min="0" max="0.5" step="0.1" value="0.2"></label>
+      <label class="atk-flip">Source digit <input id="sourceClass" type="number" min="0" max="9" value="7"></label>
+      <label class="atk-target">Target digit <input id="targetClass" type="number" min="0" max="9" value="1"></label>
+      <label class="atk-bd">Poisoned share of data <input id="poisonFrac" type="number" min="0.1" max="1" step="0.1" value="0.5"></label>
+      <label class="atk-strength"><span id="strengthLabel">Attack strength</span> <input id="attackScale" type="number" min="0" max="100" step="0.5" value="1"></label>
+      <h2 style="margin-top:14px">Defense</h2>
+      <label>Aggregation rule
+        <select id="defense">
+          <option value="none">None (FedAvg)</option>
+          <option value="median">Coordinate-wise median</option>
+          <option value="trimmed">Trimmed mean</option>
+          <option value="krum">Krum</option>
+          <option value="multikrum">Multi-Krum</option>
+          <option value="clip">Norm clipping</option>
+        </select>
+      </label>
+      <label class="def-trim">Trim from each end <input id="trim" type="number" min="0" max="0.4" step="0.05" value="0.2"></label>
+      <label class="def-krum">Assumed attackers f <input id="krumF" type="number" min="0" max="20" value="2"></label>
+      <label class="def-clip">Clip threshold (0 = auto) <input id="clipTau" type="number" min="0" max="100" step="0.1" value="0"></label>
+      <p class="hint def-clip">Auto = twice the median update size of the round, so typical honest updates pass and only unusually large ones are clipped.</p>
+      <p class="hint">Lab 3: run each attack with no defense, then with each defense. Keep the same seed.</p>
+    </section>
   </div>
 
   <div style="display:grid; gap:16px; align-content:start;">
@@ -145,11 +181,32 @@
         <div id="legend" class="hint"></div>
       </section>
       <section>
-        <h2>Client drift per round</h2>
-        <canvas id="driftChart" width="640" height="360" role="img" aria-label="Line chart of average client update size per round for each run"></canvas>
-        <p class="hint">Average distance each client's model moves away from the global model during local training, ‖w_k − wᵗ‖. Higher = clients pulling in different directions.</p>
+        <h2>Attack success rate per round</h2>
+        <canvas id="asrChart" width="640" height="360" role="img" aria-label="Line chart of attack success rate per round for targeted attacks"></canvas>
+        <p class="hint">Label flipping: share of test images of the source digit classified as the target digit. Backdoor: share of test images carrying the trigger classified as the target digit. Lower is better for the defender.</p>
       </section>
     </div>
+
+    <div class="grid2">
+      <section>
+        <h2>Map of client updates (this round)</h2>
+        <canvas id="mapChart" width="640" height="360" role="img" aria-label="Scatter plot of client updates projected to two dimensions; attackers drawn as red triangles"></canvas>
+        <p class="hint">Each mark is one client's update, squeezed from about 100,000 numbers into 2D (PCA). Close marks = similar updates. <span style="color:#2f6fde">●</span> honest · <span style="color:#d23b3b">▲</span> attacker · ringed = rejected or clipped by the defense.</p>
+      </section>
+      <section>
+        <h2>Client drift per round</h2>
+        <canvas id="driftChart" width="640" height="360" role="img" aria-label="Line chart of average client update size per round for each run"></canvas>
+        <p class="hint">Average distance honest clients' models move away from the global model during local training, ‖w_k − wᵗ‖. Higher = clients pulling in different directions.</p>
+      </section>
+    </div>
+
+    <section aria-live="polite">
+      <h2>Defense decisions</h2>
+      <div id="defenseSummary" class="hint">Choose Krum, Multi-Krum or Norm clipping to see which clients the server rejects or clips.</div>
+      <div style="max-height:220px; overflow:auto; margin-top:8px">
+        <table><thead><tr><th>Round</th><th>Attackers selected</th><th>Rejected / clipped</th><th>Attackers caught</th><th>Honest clients wrongly flagged</th></tr></thead><tbody id="defenseBody"></tbody></table>
+      </div>
+    </section>
 
     <div class="grid2">
       <section>
@@ -167,7 +224,7 @@
     <section>
       <h2>Runs</h2>
       <table>
-        <thead><tr><th>Run</th><th>Settings</th><th>Final accuracy</th><th>Avg. drift</th><th>Seconds per round</th><th>Backend</th></tr></thead>
+        <thead><tr><th>Run</th><th>Settings</th><th>Final accuracy</th><th>Attack success</th><th>Attackers caught</th><th>Seconds per round</th><th>Backend</th></tr></thead>
         <tbody id="runsBody"></tbody>
       </table>
     </section>

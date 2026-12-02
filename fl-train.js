@@ -114,3 +114,13 @@ export async function chooseBackend(tf, wanted) {
   }
   return tf.getBackend();
 }
+
+/** Share of the given test images that the global model classifies as `target` (attack success rate). */
+export function targetRate(tf, model, globalWeights, xs, target) {
+  if (!xs || xs.shape[0] === 0) return null;
+  setWeights(tf, model, globalWeights);
+  const rate = tf.tidy(() => model.predict(xs, { batchSize: 512 }).argMax(1).equal(tf.scalar(target, 'int32')).toFloat().mean());
+  const v = rate.dataSync()[0];
+  rate.dispose();
+  return v;
+}

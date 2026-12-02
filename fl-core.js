@@ -175,3 +175,60 @@ export function clientDrift(clientWeights, startWeights) {
   if (clientWeights.length === 0) return 0;
   return clientWeights.reduce((sum, w) => sum + l2Distance(w, startWeights), 0) / clientWeights.length;
 }
+
+/** Concatenate a model's layers into one flat vector. */
+export function flatten(layers) {
+  const total = layers.reduce((n, l) => n + l.length, 0);
+  const out = new Float32Array(total);
+  let o = 0;
+  layers.forEach((l) => { out.set(l, o); o += l.length; });
+  return out;
+}
+
+/** Split a flat vector back into layers shaped like `template`. */
+export function unflatten(flat, template) {
+  let o = 0;
+  return template.map((l) => { const part = flat.slice(o, o + l.length); o += l.length; return part; });
+}
+
+/**
+ * Project vectors (e.g. client updates with ~100k numbers each) onto 2D for plotting,
+ * using PCA via the small n x n Gram matrix and power iteration. Returns [[x, y], ...].
+ */
+export function pca2(vectors) {
+  const n = vectors.length;
+  if (n === 0) return [];
+  const d = vectors[0].length;
+  const mean = new Float64Array(d);
+  vectors.forEach((v) => { for (let j = 0; j < d; j++) mean[j] += v[j] / n; });
+  const G = Array.from({ length: n }, () => new Float64Array(n));
+  for (let a = 0; a < n; a++) {
+    for (let b = a; b < n; b++) {
+      let s = 0;
+      const va = vectors[a], vb = vectors[b];
+      for (let j = 0; j < d; j++) s += (va[j] - mean[j]) * (vb[j] - mean[j]);
+      G[a][b] = s; G[b][a] = s;
+    }
+  }
+  const comps = [];
+  for (let k = 0; k < 2; k++) {
+    let v = Float64Array.from({ length: n }, (_, i) => 1 + ((i * 7919) % 13) / 13); // fixed start, no randomness
+    let lambda = 0;
+    for (let it = 0; it < 300; it++) {
+      const w = new Float64Array(n);
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) w[i] += G[i][j] * v[j];
+      comps.forEach(({ vec, val }) => { // deflate components already found
+        let dot = 0;
+        for (let i = 0; i < n; i++) dot += vec[i] * v[i];
+        for (let i = 0; i < n; i++) w[i] -= val * dot * vec[i];
+      });
+      const norm = Math.hypot(...w);
+      if (norm < 1e-12) { lambda = 0; break; }
+      for (let i = 0; i < n; i++) w[i] /= norm;
+      lambda = norm;
+      v = w;
+    }
+    comps.push({ vec: v, val: lambda });
+  }
+  return Array.from({ length: n }, (_, i) => comps.map(({ vec, val }) => vec[i] * Math.sqrt(Math.max(val, 0))));
+}

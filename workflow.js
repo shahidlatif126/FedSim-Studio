@@ -8,13 +8,13 @@ export const PHASES = [
   { id: 'broadcast', title: '2. Broadcast the global model',
     text: () => 'The server sends the current global model wᵗ to every selected client. Only model weights travel over the network, never data.' },
   { id: 'train', title: '3. Local training',
-    text: (c) => c.mu > 0
+    text: (c) => (c.attackText ? c.attackText + ' ' : '') + (c.mu > 0
       ? `Each client trains on its own data for ${c.epochs} epoch(s), starting from wᵗ. FedProx minimises the local loss plus a proximal term (μ/2)·‖w − wᵗ‖² with μ = ${c.mu}, which keeps each client close to the global model.`
-      : `Each client trains on its own data for ${c.epochs} epoch(s), starting from wᵗ. With FedAvg each client simply minimises its own loss, so on non-IID data clients drift apart.` },
+      : `Each client trains on its own data for ${c.epochs} epoch(s), starting from wᵗ. With FedAvg each client simply minimises its own loss, so on non-IID data clients drift apart.`) },
   { id: 'upload', title: '4. Upload the updates',
     text: () => 'Each client sends its new weights w_k back to the server. The raw data never leaves the device.' },
-  { id: 'aggregate', title: '5. Aggregate (FedAvg)',
-    text: () => 'The server averages the client models, weighted by how much data each client has: wᵗ⁺¹ = Σ (n_k / n) · w_k.' },
+  { id: 'aggregate', title: (c) => `5. Aggregate (${c.defenseName || 'FedAvg'})`,
+    text: (c) => c.defenseText || 'The server averages the client models, weighted by how much data each client has: wᵗ⁺¹ = Σ (n_k / n) · w_k.' },
   { id: 'evaluate', title: '6. Evaluate',
     text: (c) => c.accuracy == null ? 'The server tests the new global model on held-out test data.'
       : `The new global model scores ${(c.accuracy * 100).toFixed(1)}% on held-out test data. Then the next round begins.` },
@@ -45,6 +45,7 @@ export class WorkflowView {
     this.svg.innerHTML = '';
     this.n = numClients;
     this.cancelled = false;
+    this.attackers = new Set(); this.flags = null;
     const cx = 300, cy = 175, rx = 245, ry = 135;
     this.server = { x: cx, y: cy };
     this.r = numClients <= 12 ? 19 : numClients <= 25 ? 14 : 9;
@@ -68,6 +69,7 @@ export class WorkflowView {
       g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') this.onClientClick(i); });
       this.nodes.push(c);
     });
+    this.marks = this.el('g', {});
     this.packets = this.el('g', {});
     this.serverLabel.textContent = '';
   }
@@ -75,7 +77,7 @@ export class WorkflowView {
   /** Show the phase's explanation, animate it, and in step mode wait for "Next step". */
   async phase(id, ctx, animate) {
     const p = PHASES.find((q) => q.id === id);
-    this.explainTitle.textContent = p.title;
+    this.explainTitle.textContent = typeof p.title === 'function' ? p.title(ctx) : p.title;
     this.explainText.textContent = p.text(ctx);
     if (animate) await animate();
     if (this.stepMode && !this.cancelled) {
@@ -88,7 +90,8 @@ export class WorkflowView {
     const set = new Set(selectedIds);
     this.nodes.forEach((c, i) => {
       c.setAttribute('fill', '#fff');
-      c.setAttribute('stroke', set.has(i) ? '#2f6fde' : '#c9ced8');
+      const bad = this.attackers && this.attackers.has(i);
+      c.setAttribute('stroke', bad ? '#d23b3b' : set.has(i) ? '#2f6fde' : '#c9ced8');
       c.setAttribute('stroke-width', set.has(i) ? 2.5 : 1.2);
       c.setAttribute('opacity', set.has(i) ? 1 : 0.45);
       this.spokes[i].setAttribute('stroke', set.has(i) ? '#9dbcf0' : '#eceef2');
@@ -101,6 +104,28 @@ export class WorkflowView {
   }
 
   setServerText(t) { this.serverLabel.textContent = t; }
+
+  /** Attackers get a red outline and a small red warning triangle (shape cue, not only colour). */
+  markAttackers(attackers) {
+    this.attackers = attackers;
+    attackers.forEach((i) => {
+      const p = this.clients[i], r = this.r;
+      const x = p.x + r * 0.8, y = p.y - r * 0.8, s = Math.max(7, r * 0.55);
+      this.el('path', { d: `M${x} ${y - s}L${x + s} ${y + s * 0.7}L${x - s} ${y + s * 0.7}Z`, fill: '#d23b3b', stroke: '#fff', 'stroke-width': 1 }, this.marks);
+      this.el('text', { x, y: y + s * 0.55, 'text-anchor': 'middle', 'font-size': Math.max(8, s), 'font-weight': 700, fill: '#fff' }, this.marks).textContent = '!';
+    });
+  }
+
+  /** Draw a cross over clients the defense rejected or clipped this round. */
+  markFlagged(ids) {
+    this.clearFlags();
+    this.flags = this.el('g', {});
+    ids.forEach((i) => {
+      const p = this.clients[i], r = this.r * 0.75;
+      this.el('path', { d: `M${p.x - r} ${p.y - r}L${p.x + r} ${p.y + r}M${p.x + r} ${p.y - r}L${p.x - r} ${p.y + r}`, stroke: '#1d2433', 'stroke-width': 3, 'stroke-linecap': 'round' }, this.flags);
+    });
+  }
+  clearFlags() { if (this.flags) { this.flags.remove(); this.flags = null; } }
 
   /** Move small "model" packets along the spokes. toClients = true for broadcast, false for upload. */
   movePackets(ids, toClients, color) {

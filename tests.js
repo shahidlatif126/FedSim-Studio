@@ -1,6 +1,8 @@
 // tests.js — self-tests for the federated-learning core. Runs in the browser (tests.html)
 // and in Node.js (`node run-tests.mjs`), so the same checks can later run automatically on GitHub.
-import { makeRng, shuffle, sampleDirichlet, partitionIID, partitionDirichlet, classCounts, heterogeneityScore, sampleClients, fedAvg, l2Distance, clientDrift } from './fl-core.js';
+import { makeRng, shuffle, sampleDirichlet, partitionIID, partitionDirichlet, classCounts, heterogeneityScore, sampleClients, fedAvg, l2Distance, clientDrift, flatten, unflatten, pca2 } from './fl-core.js';
+import { chooseAttackers, flipLabels, stampTrigger, poisonBackdoor, craftUpdate, TRIGGER_PIXELS } from './attacks.js';
+import { aggregate, detectionStats, norm } from './defenses.js';
 
 const near = (a, b, tol = 1e-6) => Math.abs(a - b) <= tol;
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
@@ -85,6 +87,81 @@ export const tests = [
     const drift = clientDrift([[Float32Array.of(1, 0)], [Float32Array.of(0, 3)]], g);
     assert(near(drift, 2), 'got ' + drift);
   }],
+  // ----- v0.3: attacks -----
+  ['Flatten then unflatten gives back the same layers', () => {
+    const layers = [Float32Array.of(1, 2), Float32Array.of(3), Float32Array.of(4, 5, 6)];
+    const back = unflatten(flatten(layers), layers);
+    assert(back.length === 3 && back.every((l, i) => l.every((v, j) => v === layers[i][j])), 'layers differ');
+  }],
+  ['Attackers: 20% of 10 clients = 2, same seed = same clients', () => {
+    const a = chooseAttackers(10, 0.2, 42), b = chooseAttackers(10, 0.2, 42);
+    assert(a.size === 2 && [...a].every((i) => b.has(i)), 'got ' + [...a]);
+  }],
+  ['Label flipping changes only the source class', () => {
+    const y = flipLabels(Uint8Array.of(7, 1, 7, 3), 7, 1);
+    assert(Array.from(y).join() === '1,1,1,3', 'got ' + Array.from(y));
+  }],
+  ['Backdoor trigger sets exactly 16 pixels of the right image', () => {
+    const x = new Float32Array(2 * 784);
+    stampTrigger(x, 1);
+    const ones = x.reduce((n, v) => n + (v === 1 ? 1 : 0), 0);
+    assert(ones === 16 && TRIGGER_PIXELS.every((p) => x[784 + p] === 1) && x.subarray(0, 784).every((v) => v === 0), 'wrong pixels');
+  }],
+  ['Backdoor poisoning relabels the poisoned share and leaves the original untouched', () => {
+    const x = new Float32Array(10 * 784), y = Uint8Array.from({ length: 10 }, (_, i) => i % 3);
+    const p = poisonBackdoor(x, y, 9, 0.5, makeRng(1));
+    assert(Array.from(p.y).filter((v) => v === 9).length === 5, 'expected 5 poisoned labels');
+    assert(x.every((v) => v === 0) && !y.includes(9), 'original data was modified');
+  }],
+  ['Sign flipping sends minus scale times the update', () => {
+    const u = craftUpdate('signflip', Float32Array.of(1, -2), 3, makeRng(1));
+    assert(near(u[0], -3) && near(u[1], 6), 'got ' + Array.from(u));
+  }],
+  ['Random-noise attack has roughly the requested standard deviation', () => {
+    const u = craftUpdate('gaussian', new Float32Array(20000), 2, makeRng(5));
+    const sd = Math.sqrt(u.reduce((s, v) => s + v * v, 0) / u.length);
+    assert(Math.abs(sd - 2) < 0.1, 'sd ' + sd.toFixed(3));
+  }],
+  // ----- v0.3: defenses -----
+  ['No defense = weighted average, same as FedAvg', () => {
+    const { delta } = aggregate('none', [Float32Array.of(0, 10), Float32Array.of(4, 2)], [1, 3]);
+    assert(near(delta[0], 3) && near(delta[1], 4), 'got ' + Array.from(delta));
+  }],
+  ['Median ignores one extreme value', () => {
+    const { delta } = aggregate('median', [Float32Array.of(1), Float32Array.of(2), Float32Array.of(1000)], [1, 1, 1]);
+    assert(near(delta[0], 2), 'got ' + delta[0]);
+  }],
+  ['Trimmed mean drops the largest and smallest value', () => {
+    // values 1, 2, 3, 4, 100 with trim 0.2 -> drop 1 and 100 -> mean of 2, 3, 4 = 3
+    const ups = [1, 2, 3, 4, 100].map((v) => Float32Array.of(v));
+    const { delta } = aggregate('trimmed', ups, [1, 1, 1, 1, 1], { trim: 0.2 });
+    assert(near(delta[0], 3), 'got ' + delta[0]);
+  }],
+  ['Krum rejects an outlier and keeps an honest update', () => {
+    const ups = [Float32Array.of(1, 1), Float32Array.of(1.1, 0.9), Float32Array.of(0.9, 1.1), Float32Array.of(1, 1.05), Float32Array.of(50, -50)];
+    const { flagged, delta } = aggregate('krum', ups, [1, 1, 1, 1, 1], { f: 1 });
+    assert(flagged[4] && flagged.filter((f) => !f).length === 1, 'flags ' + flagged);
+    assert(Math.abs(delta[0] - 1) < 0.2, 'kept update ' + Array.from(delta));
+  }],
+  ['Multi-Krum keeps n − f updates and drops the outlier', () => {
+    const ups = [Float32Array.of(1, 1), Float32Array.of(1.1, 0.9), Float32Array.of(0.9, 1.1), Float32Array.of(1, 1.05), Float32Array.of(50, -50)];
+    const { flagged } = aggregate('multikrum', ups, [1, 1, 1, 1, 1], { f: 1 });
+    assert(flagged.join() === 'false,false,false,false,true', 'flags ' + flagged);
+  }],
+  ['Norm clipping shrinks a long update to the threshold', () => {
+    const { delta, flagged } = aggregate('clip', [Float32Array.of(30, 40)], [1], { clip: 5 });
+    assert(flagged[0] && near(norm(delta), 5, 1e-4), 'norm ' + norm(delta));
+  }],
+  ['Detection stats count caught, false alarms and missed attackers', () => {
+    const s = detectionStats([true, true, false, false], [true, false, true, false]);
+    assert(s.tp === 1 && s.fp === 1 && s.fn === 1, JSON.stringify(s));
+  }],
+  ['PCA map keeps distances for points that already lie in 2D', () => {
+    const pts = [[0, 0], [3, 0], [0, 4], [1, 1]].map(([a, b]) => Float32Array.of(a, b, 0));
+    const p = pca2(pts);
+    const dist = (u, v) => Math.hypot(u[0] - v[0], u[1] - v[1]);
+    assert(near(dist(p[0], p[1]), 3, 1e-3) && near(dist(p[1], p[2]), 5, 1e-3), 'distances changed');
+  }],
 ];
 
 /** Two clients with a simple separable task (class 0 vs class 1). */
@@ -150,5 +227,32 @@ export const tfTests = [
     const diff = l2Distance(a.weights, b.weights);
     assert(diff < 1e-4, 'runs differ by ' + diff);
     return 'difference ' + diff.toExponential(1);
+  }],
+  ['Under a noise attack, Krum keeps learning while plain FedAvg breaks', async (tf, T) => {
+    const { x, y, n, d } = toyData(15);
+    const q = n / 4;
+    const parts = [0, 1, 2, 3].map((k) => ({ x: x.slice(k * q * d, (k + 1) * q * d), y: y.slice(k * q, (k + 1) * q) }));
+    const xs = tf.tensor2d(x, [n, d]);
+    const ys = tf.tidy(() => tf.oneHot(tf.tensor1d(Int32Array.from(y), 'int32'), 10).toFloat());
+    const result = {};
+    for (const method of ['none', 'krum']) {
+      const model = T.createModel(tf, 'mlp', 5), opt = tf.train.sgd(0.1), rng = makeRng(3);
+      let g = T.getWeights(model);
+      for (let r = 0; r < 3; r++) {
+        const gFlat = flatten(g), ups = [];
+        for (let k = 0; k < 4; k++) {
+          const res = await T.trainClient(tf, model, opt, g, parts[k].x, parts[k].y, 10, 1, 32, 0);
+          const u = flatten(res.weights).map((v, j) => v - gFlat[j]);
+          ups.push(k === 3 ? craftUpdate('gaussian', u, 5, rng) : u); // client 4 is the attacker
+        }
+        const { delta } = aggregate(method, ups, [q, q, q, q], { f: 1 });
+        g = unflatten(gFlat.map((v, j) => v + delta[j]), g);
+      }
+      result[method] = T.evaluate(tf, model, g, { xs, ys }).accuracy;
+      model.dispose(); opt.dispose();
+    }
+    tf.dispose([xs, ys]);
+    assert(result.krum > 0.9 && result.krum > result.none + 0.2, `Krum ${(result.krum * 100).toFixed(1)}%, FedAvg ${(result.none * 100).toFixed(1)}%`);
+    return `Krum ${(result.krum * 100).toFixed(1)}% vs FedAvg ${(result.none * 100).toFixed(1)}%`;
   }],
 ];
