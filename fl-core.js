@@ -152,3 +152,26 @@ export function fedAvg(clientWeights, clientSizes) {
     return out;
   });
 }
+
+/** Euclidean (L2) distance between two models, each an array of Float32Array layers. */
+export function l2Distance(a, b) {
+  let s = 0;
+  a.forEach((layer, i) => {
+    const other = b[i];
+    for (let j = 0; j < layer.length; j++) {
+      const d = layer[j] - other[j];
+      s += d * d;
+    }
+  });
+  return Math.sqrt(s);
+}
+
+/**
+ * Client drift for one round: the average distance each client's model moved away from
+ * the global model it started from, i.e. mean of ||w_k - w_t||. On non-IID data clients
+ * pull in different directions and this number grows; FedProx is designed to shrink it.
+ */
+export function clientDrift(clientWeights, startWeights) {
+  if (clientWeights.length === 0) return 0;
+  return clientWeights.reduce((sum, w) => sum + l2Distance(w, startWeights), 0) / clientWeights.length;
+}

@@ -1,69 +1,59 @@
-# FedSim Studio — First test
+# FedSim Studio v0.2 — How a federated round works
 
-A browser-only federated learning simulator, first test. Simulated clients train a model on
-their own slice of the data, and a server combines their weights with **FedAvg**. It compares
-**IID** and **non-IID (Dirichlet)** data splits on MNIST. No install and no server are needed:
-everything runs in the student's browser, using TensorFlow.js loaded from a CDN.
+A browser-only federated learning simulator for teaching. v0.2 adds:
+
+- **Round animation:** the server sends the model out, clients train, and updates come back.
+- **Step-by-step mode:** pauses after each of the 6 steps, with a plain-language explanation.
+- **FedProx**, alongside FedAvg, using a custom training loop with the proximal term (μ/2)·‖w − wᵗ‖².
+- **Centralized baseline:** all data pooled on one machine, as the reference to beat.
+- **Client drift chart:** the average distance clients move away from the global model in each round.
+- **Client inspector:** click any client to see its digits, local loss and update size per round.
+- 7 new self-tests, for 20 in total.
+
+## Update your GitHub Pages site
+
+Upload these files to the same repository as before. GitHub replaces the old versions.
+
+1. On the repository page choose **Add file → Upload files**.
+2. Drag in all 11 files: `index.html`, `app.js`, `workflow.js`, `fl-core.js`, `fl-train.js`,
+   `data.js`, `tests.html`, `tests.js`, `run-tests.mjs`, `README.md`, `LAB2.md`.
+3. Write a short message, e.g. "v0.2: round animation, FedProx", and press **Commit changes**.
+4. Wait 1–2 minutes, then open the site. If you still see v0.1, press Ctrl + F5
+   (Cmd + Shift + R on a Mac) to bypass the browser cache.
+5. Open `tests.html` first. Expect **All 20 tests passed**.
+
+Tip: if you want to keep v0.1 too, upload v0.2 into a folder instead. Type `v2/` in front of
+each file name when uploading, and the new version will live at `…/fedsim-studio/v2/`.
 
 ## Files
 
 | File | What it does |
 | --- | --- |
-| `index.html` | The simulator page (settings, accuracy chart, client × digit heatmap, run table, log) |
-| `app.js` | Runs the federated rounds and draws the results |
-| `fl-core.js` | Pure FL logic: seeded random numbers, IID and Dirichlet partitioning, client sampling, FedAvg |
-| `fl-train.js` | TensorFlow.js model, local client training, evaluation, backend choice |
-| `data.js` | Loads MNIST (from the TensorFlow.js examples' public copy), or makes synthetic data offline |
-| `tests.html`, `tests.js` | Self-tests: 13 checks on the core maths + 1 end-to-end TensorFlow.js check |
-| `run-tests.mjs` | Optional: run the core tests in a terminal with `node run-tests.mjs` |
+| `index.html` | The simulator page |
+| `app.js` | Runs the rounds; draws the charts, heatmap and client inspector |
+| `workflow.js` | **New.** Round animation, step-by-step mode and the explanation text for each step |
+| `fl-core.js` | Pure FL logic: seeded randomness, partitioning, client sampling, FedAvg, **drift** |
+| `fl-train.js` | TensorFlow.js model and the **custom local training loop (FedAvg / FedProx)** |
+| `data.js` | MNIST loader and the synthetic offline dataset |
+| `tests.html`, `tests.js`, `run-tests.mjs` | Self-tests: 16 on the core maths + 4 TensorFlow.js tests |
+| `LAB2.md` | **New.** Lab 2 worksheet: client drift and FedProx |
 
-## Put it online with GitHub Pages
+## What the self-tests check
 
-1. Sign in at github.com and create a new **public** repository, e.g. `fedsim-studio`.
-2. On the repository page choose **Add file → Upload files**, drag in all the files in this
-   folder (not the folder itself), and press **Commit changes**.
-3. Go to **Settings → Pages**. Under *Build and deployment* set **Source: Deploy from a branch**,
-   **Branch: main**, folder **/(root)**, and press **Save**.
-4. Wait 1–2 minutes and refresh the page. The address appears at the top, for example
-   `https://YOUR-USERNAME.github.io/fedsim-studio/`.
-5. Open `…/tests.html` first, then the main page. Share the main link with students.
+- Core maths (16), including:
+  - FedAvg against hand-computed values
+  - IID and non-IID splits keep every sample exactly once
+  - L2 distance (a 3-4-5 triangle)
+  - client drift
+- TensorFlow.js (4):
+  - FedAvg learns a simple task (> 95%)
+  - local training lowers the loss
+  - **FedProx with μ = 1 keeps a client closer to the global model than FedAvg**
+  - **FedProx with μ = 0 gives exactly the FedAvg result**
 
-Every later change is the same: upload the changed file and commit. GitHub Pages updates the
-site within a minute or two.
+## Speed notes
 
-## Run it on your own computer (optional)
-
-ES modules don't load from a double-clicked file, so start a tiny local web server in this folder:
-
-```
-python -m http.server 8000
-```
-
-Then open http://localhost:8000 in your browser.
-
-## First-test checklist
-
-1. **Self-tests:** open `tests.html`. Expect *All 14 tests passed*.
-2. **IID baseline:** dataset MNIST, IID, 10 clients, 10 rounds, then Run. Accuracy should climb
-   steadily round by round.
-3. **Non-IID:** change the split to Non-IID, α = 0.1, and Run again. The heatmap should show each
-   client holding only a few digits, and the orange curve should rise more slowly and more
-   unevenly than the IID one.
-4. **Reproducibility:** run the same settings twice with the same seed. The curves should
-   (almost) overlap; tiny differences can come from GPU arithmetic.
-5. **Speed:** note *Seconds per round* and *Backend* on your laptop, a lab PC and a phone.
-   Round 1 is slower because the GPU code is being prepared (warm-up).
-6. **Offline fallback:** if your campus network blocks the MNIST download, choose
-   *Synthetic (offline)*. It shows the same IID vs non-IID effect.
-
-Record the results in a small table (device, browser, backend, seconds per round, final
-accuracy, IID vs non-IID). Those numbers decide how many clients and which model the
-classroom labs can use.
-
-## Classroom demo script (5 minutes)
-
-1. Explain the round: the server sends the model, each client trains on its own data, and the
-   server averages the weights.
-2. Run IID: "every hospital sees every kind of patient."
-3. Run Non-IID α = 0.1 and point at the heatmap: "each hospital sees only a few kinds."
-4. Compare the two curves and ask: why does non-IID data slow the global model down?
+- FedProx takes about 1.5× longer per round than FedAvg, because it computes the extra
+  proximal term on every training step.
+- Animation adds about 2 s per round on *Normal* and about 5 s on *Slow*. Use *Off* for long runs.
+- Rounds with 5 local epochs take about 5× longer than with 1.

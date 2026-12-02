@@ -1,9 +1,9 @@
-// fl-train.js — the TensorFlow.js side: model, local client training, evaluation.
+// fl-train.js — the TensorFlow.js side: model, local client training (FedAvg / FedProx), evaluation.
 // `tf` is the global TensorFlow.js object loaded by the page's <script> tag.
 import { IMAGE_SIZE } from './data.js';
 
-/** Create and compile a small model. kind: 'mlp' (fast) or 'cnn' (more accurate, slower). */
-export function createModel(tf, kind, learningRate, seed) {
+/** Create a small model. kind: 'mlp' (fast) or 'cnn' (more accurate, slower). */
+export function createModel(tf, kind, seed) {
   const init = () => tf.initializers.glorotUniform({ seed });
   const model = tf.sequential();
   if (kind === 'cnn') {
@@ -18,8 +18,8 @@ export function createModel(tf, kind, learningRate, seed) {
     model.add(tf.layers.dense({ units: 128, activation: 'relu', inputShape: [IMAGE_SIZE], kernelInitializer: init() }));
     model.add(tf.layers.dense({ units: 10, activation: 'softmax', kernelInitializer: init() }));
   }
-  // Plain SGD, as in the original FedAvg paper. SGD keeps no state between clients.
-  model.compile({ optimizer: tf.train.sgd(learningRate), loss: 'categoricalCrossentropy', metrics: ['accuracy'] });
+  // Compiled only so model.evaluate() can report loss and accuracy; training uses our own loop below.
+  model.compile({ optimizer: 'sgd', loss: 'categoricalCrossentropy', metrics: ['accuracy'] });
   return model;
 }
 
@@ -37,19 +37,49 @@ export function setWeights(tf, model, arrays) {
 }
 
 /**
- * One client's local training: start from the global weights, run `epochs` passes over
- * the client's own data, and return the updated weights. Raw data never leaves this function;
- * only the weights do — that is the core idea of federated learning.
+ * One client's local training, starting from the global weights.
+ *   FedAvg  (mu = 0): minimise the client's own loss F_k(w).
+ *   FedProx (mu > 0): minimise F_k(w) + (mu / 2) * ||w - w_global||^2, which pulls the
+ *                     client back towards the global model and limits client drift.
+ * Only the new weights leave this function; the raw data never does.
+ * Returns { weights, loss } where loss is the client's average data loss in its last epoch.
  */
-export async function trainClient(tf, model, globalWeights, x, y, numClasses, epochs, batchSize) {
+export async function trainClient(tf, model, optimizer, globalWeights, x, y, numClasses, epochs, batchSize, mu = 0) {
   setWeights(tf, model, globalWeights);
-  const xs = tf.tensor2d(x, [y.length, IMAGE_SIZE]);
-  const labels = tf.tensor1d(Int32Array.from(y), 'int32');
-  const ys = tf.oneHot(labels, numClasses).toFloat();
-  // shuffle: false because the caller already shuffles with the seeded rng (reproducible runs).
-  await model.fit(xs, ys, { epochs, batchSize, shuffle: false, verbose: 0 });
-  tf.dispose([xs, labels, ys]);
-  return getWeights(model);
+  const vars = model.trainableWeights.map((w) => w.read());
+  const n = y.length;
+  const xs = tf.tensor2d(x, [n, IMAGE_SIZE]);
+  const ys = tf.tidy(() => tf.oneHot(tf.tensor1d(Int32Array.from(y), 'int32'), numClasses).toFloat());
+  const anchors = mu > 0 ? globalWeights.map((a, i) => tf.tensor(a, vars[i].shape)) : null;
+  const lastEpochLosses = [];
+
+  for (let e = 0; e < epochs; e++) {
+    for (let start = 0; start < n; start += batchSize) {
+      const size = Math.min(batchSize, n - start);
+      let dataLoss = null;
+      const cost = optimizer.minimize(() => {
+        const xb = xs.slice([start, 0], [size, IMAGE_SIZE]);
+        const yb = ys.slice([start, 0], [size, numClasses]);
+        const preds = model.apply(xb, { training: true });
+        const ce = tf.metrics.categoricalCrossentropy(yb, preds).mean();
+        if (!anchors) return ce;
+        dataLoss = tf.keep(ce.clone());
+        const prox = tf.addN(vars.map((v, i) => tf.sum(tf.square(tf.sub(v, anchors[i])))));
+        return tf.add(ce, tf.mul(mu / 2, prox));
+      }, true, vars);
+      if (e === epochs - 1) {
+        // Report only the data loss, so FedAvg and FedProx losses are comparable.
+        if (dataLoss) { lastEpochLosses.push(dataLoss); cost.dispose(); } else lastEpochLosses.push(cost);
+      } else {
+        cost.dispose();
+        if (dataLoss) dataLoss.dispose();
+      }
+    }
+  }
+  const meanT = tf.tidy(() => tf.stack(lastEpochLosses).mean());
+  const loss = meanT.dataSync()[0];
+  tf.dispose([xs, ys, meanT, ...lastEpochLosses, ...(anchors || [])]);
+  return { weights: getWeights(model), loss };
 }
 
 /** Evaluate the global model on the test set. Returns { loss, accuracy }. */
@@ -64,9 +94,7 @@ export function evaluate(tf, model, globalWeights, testTensors) {
 /** Build the (kept) test tensors once per run. */
 export function makeTestTensors(tf, testX, testY, numClasses) {
   const xs = tf.tensor2d(testX, [testY.length, IMAGE_SIZE]);
-  const labels = tf.tensor1d(Int32Array.from(testY), 'int32');
-  const ys = tf.oneHot(labels, numClasses).toFloat();
-  labels.dispose();
+  const ys = tf.tidy(() => tf.oneHot(tf.tensor1d(Int32Array.from(testY), 'int32'), numClasses).toFloat());
   return { xs, ys, dispose: () => tf.dispose([xs, ys]) };
 }
 

@@ -21,7 +21,7 @@
   <ol id="results"></ol>
 
 <script type="module">
-  import { tests, tfSmokeTest } from './tests.js';
+  import { tests, tfTests } from './tests.js';
   import * as train from './fl-train.js';
   const list = document.getElementById('results');
   let passed = 0, failed = 0;
@@ -34,13 +34,14 @@
   for (const [name, fn] of tests) {
     try { fn(); report(name, true); } catch (e) { report(name, false, e.message); }
   }
-  const name = 'TensorFlow.js end to end: 2 clients + FedAvg learn a simple task (> 95%)';
-  try {
-    if (!window.tf) throw new Error('TensorFlow.js did not load');
+  if (!window.tf) report('TensorFlow.js tests', false, 'TensorFlow.js did not load');
+  else {
     await window.tf.ready();
-    const acc = await tfSmokeTest(window.tf, train);
-    report(name, true, `${(acc * 100).toFixed(1)}% on backend ${window.tf.getBackend()}`);
-  } catch (e) { report(name, false, e.message); }
+    for (const [name, fn] of tfTests) {
+      try { const detail = await fn(window.tf, train); report(name, true, `${detail} (backend ${window.tf.getBackend()})`); }
+      catch (e) { report(name, false, e.message); }
+    }
+  }
   const s = document.getElementById('summary');
   s.textContent = failed === 0 ? `All ${passed} tests passed` : `${failed} failed, ${passed} passed`;
   s.className = failed === 0 ? 'pass' : 'fail';
