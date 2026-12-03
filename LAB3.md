@@ -84,29 +84,33 @@ Measured on the *Synthetic (offline)* dataset with the common settings (IID, 10 
 | Sign flip ×4 | Median | 100% | — | — | — |
 | Sign flip ×4 | Trimmed mean (0.2) | 100% | — | — | — |
 | Sign flip ×4 | Multi-Krum (f = 2) | 100% | — | 20 / 20 | 0 |
-| Sign flip ×4 | Norm clipping (auto) | 95.2% | — | 20 / 20 | 2 |
-| Backdoor ×1 (20%) | None | 100% | 3.3% | — | — |
-| Backdoor ×5 | None | 85.2% | 100% | — | — |
-| Backdoor ×5 | Norm clipping (auto) | 100% | 4.7% | 20 / 20 | 0 |
+| Sign flip ×4 | Norm clipping (auto) | 98.0% (uneven) | — | 20 / 20 | 0 |
+| Backdoor ×1 (20%) | None | 100% | 2.1% | — | — |
+| Backdoor ×5 | None | 89.6% | 100% | — | — |
+| Backdoor ×5 | Norm clipping (auto) | 100% | 2.9% | 20 / 20 | 0 |
 | Backdoor ×5 | Krum (f = 2) | 100% | 0% | 20 / 20 | 70 |
 | Backdoor ×5 | Median | 100% | 0% | — | — |
-| Random noise SD 1 (20%) | None | 51.4% | — | — | — |
-| Random noise SD 0.5 | None | 80.9% | — | — | — |
+| Random noise SD 1 (20%) | None | 48.4% | — | — | — |
+| Random noise SD 0.5 | None | 80.2% | — | — | — |
 | Random noise SD 0.5 | Krum (f = 2) | 100% | — | 20 / 20 | 70 |
 | Random noise SD 0.5 | Multi-Krum (f = 2) | 100% | — | 20 / 20 | 0 |
-| Label flip 7→1 (20%) | None | 99.9% | 1.0% | — | — |
-| Label flip 7→1 (40%) | None | 94.1% | 60.8% | — | — |
+| Label flip 7→1 (20%) | None | 100% | 0% | — | — |
+| Label flip 7→1 (40%) | None | 94.2% | 59.3% | — | — |
 | Label flip 7→1 (40%) | Median | 100% | 0% | — | — |
-| Label flip 7→1 (40%) | Multi-Krum (f = 4) | 100% | 0% | 34 / 40 | 6 |
+| Label flip 7→1 (40%) | Multi-Krum (f = 4) | 100% | 0% | 33 / 40 | 7 |
 
 Points worth drawing out:
 
-- **Accuracy curves swing wildly under the boosted backdoor** (e.g. down to 10% and back up).
+- **Accuracy curves swing wildly under the boosted backdoor** (from 77% down to 10% in round 4,
+  then back up).
   Boosting makes the backdoor work, but it also makes it less stealthy.
 - **Krum's 70 false alarms** come from keeping only one update per round, so 7 honest clients are
   discarded every round. Multi-Krum keeps the n − f best and has none.
+- **Clipping limits sign flipping but does not fix it:** accuracy swings between 50% and 80%
+  before reaching 98% in round 10, because shrinking an update does not fix its direction.
 - **Non-IID makes things worse:** with Dirichlet α = 0.5, the boosted backdoor with no defense
-  wrecked the model (14.8% accuracy), while Multi-Krum still reached 99.7% with 0% attack success.
+  dragged accuracy down to 48.5% (attack success 100%), while Multi-Krum still reached 99.8%
+  with 0% attack success.
 - **These defenses are not guarantees.** Stealthier attacks (small, well-disguised updates) and
   very non-IID data defeat them, which is an active research area.
 

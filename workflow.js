@@ -11,8 +11,10 @@ export const PHASES = [
     text: (c) => (c.attackText ? c.attackText + ' ' : '') + (c.localDpText ? c.localDpText + ' ' : '') + (c.mu > 0
       ? `Each client trains on its own data for ${c.epochs} epoch(s), starting from wᵗ. FedProx minimises the local loss plus a proximal term (μ/2)·‖w − wᵗ‖² with μ = ${c.mu}, which keeps each client close to the global model.`
       : `Each client trains on its own data for ${c.epochs} epoch(s), starting from wᵗ. With FedAvg each client simply minimises its own loss, so on non-IID data clients drift apart.`) },
-  { id: 'upload', title: '4. Upload the updates',
-    text: () => 'Each client sends its new weights w_k back to the server. The raw data never leaves the device.' },
+  { id: 'upload', title: (c) => c.secagg ? '4. Upload the updates (masked)' : '4. Upload the updates',
+    text: (c) => c.secagg
+      ? 'Secure aggregation: every pair of clients agreed on a random mask; one adds it, the other subtracts it. Each masked update looks like noise to the server, but when all of them are added up the masks cancel and only the sum remains.'
+      : 'Each client sends its new weights w_k back to the server. The raw data never leaves the device, but as Lab 5 shows, the update can still give it away.' },
   { id: 'aggregate', title: (c) => `5. Aggregate (${c.defenseName || 'FedAvg'})`,
     text: (c) => c.defenseText || 'The server averages the client models, weighted by how much data each client has: wᵗ⁺¹ = Σ (n_k / n) · w_k.' },
   { id: 'evaluate', title: '6. Evaluate',

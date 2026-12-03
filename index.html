@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FedSim Studio v0.4 – Privacy Lab</title>
+  <title>FedSim Studio v0.5 – Can the server see your data?</title>
   <link rel="icon" href="data:,">
   <!-- TensorFlow.js and its WebGPU backend, loaded from a public CDN (no install needed) -->
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
@@ -51,14 +51,20 @@
     .sees figcaption { font-size:13px; color:var(--muted); margin-top:4px; }
     .meter { height:14px; background:#eef0f4; border-radius:7px; overflow:hidden; margin:4px 0 6px; }
     #meterBar { height:100%; width:0; background:#19a979; transition: width .3s; }
+    .inv-grid { display:grid; grid-template-columns: 190px 1fr; gap:10px 14px; align-items:center; }
+    .inv-label { font-size:13.5px; font-weight:600; }
+    .inv-row { display:flex; gap:10px; flex-wrap:wrap; }
+    .inv-row figure { margin:0; text-align:center; }
+    .inv-row canvas { width:84px; height:84px; image-rendering: pixelated; border:1px solid var(--line); border-radius:4px; background:#000; }
+    .inv-row figcaption { font-size:12px; color:var(--muted); }
     .badge { display:inline-block; background:#fbe9e9; color:#a32424; border:1px solid #f0b8b8; border-radius:10px; padding:1px 8px; font-size:12.5px; font-weight:600; margin-left:6px; }
     .inspect-num { color:var(--ink); font-weight:600; }
   </style>
 </head>
 <body>
 <header>
-  <h1>FedSim Studio v0.4 — Privacy Lab</h1>
-  <p>Add differential privacy, watch the privacy budget fill up, and see exactly what the server can see. The Attack Lab from v0.3 is still here. Everything runs on this computer, with simulated clients only. <a href="tests.html">Run the self-tests</a></p>
+  <h1>FedSim Studio v0.5 — Can the server see your data?</h1>
+  <p>Five labs in one page: the FL workflow, client drift, attacks and defenses, differential privacy, and now a server that tries to rebuild clients' images from their updates. Everything runs on this computer, with simulated clients only. <a href="tests.html">Run the self-tests</a></p>
 </header>
 
 <main>
@@ -72,6 +78,7 @@
           <option value="lab2">Lab 2: Drift and FedProx</option>
           <option value="lab3">Lab 3: Attacks (backdoor)</option>
           <option value="lab4">Lab 4: Privacy (central DP)</option>
+          <option value="lab5">Lab 5: Can the server see your data?</option>
         </select>
       </label>
       <p class="hint">A preset fills in the starting settings for a lab. The dataset choice is kept.</p>
@@ -155,6 +162,10 @@
         <div class="buttons"><button id="sweepBtn">Sweep noise levels</button></div>
         <p class="hint">The sweep runs the current settings at σ = 0.3, 0.5, 0.8, 1.2, 2 and 4, then plots accuracy against ε.</p>
       </div>
+      <label>Secure aggregation <input id="secagg" type="checkbox" style="width:auto"></label>
+      <p class="hint">Clients mask their updates so the server only learns their sum. Robust defenses (Attack Lab) cannot work with it: they need to see each update.</p>
+      <label>Server tries to rebuild client images <input id="invert" type="checkbox" style="width:auto"></label>
+      <p class="hint">Gradient inversion: needs the logistic regression or MLP model.</p>
       <p class="hint">Lab 4: Logistic regression, 1000 clients, clients per round 0.1, 30 rounds, animation Off. DP needs many clients: the noise is shared out across everyone in a round.</p>
     </section>
 
@@ -192,6 +203,18 @@
       <p class="hint def-clip">Auto = twice the median update size of the round, so typical honest updates pass and only unusually large ones are clipped.</p>
       <p class="hint">Lab 3: run each attack with no defense, then with each defense. Keep the same seed.</p>
     </section>
+
+    <section aria-labelledby="share-h" style="margin-top:16px">
+      <h2 id="share-h">Share and save</h2>
+      <div class="buttons">
+        <button id="shareBtn">Copy share link</button>
+        <button id="saveBtn">Save settings</button>
+        <button id="loadBtn">Load settings</button>
+        <button id="csvBtn">Download results (CSV)</button>
+      </div>
+      <input id="loadFile" type="file" accept=".json,application/json" style="display:none">
+      <p class="hint" id="shareNote">A share link opens this page with exactly your current settings: handy for handing out a lab.</p>
+    </section>
   </div>
 
   <div style="display:grid; gap:16px; align-content:start;">
@@ -220,6 +243,17 @@
         <figure><canvas id="seeRecv" width="168" height="168"></canvas><figcaption id="capRecv">What the server receives</figcaption></figure>
         <figure><canvas id="seeRel" width="168" height="168"></canvas><figcaption id="capRel">What everyone sees: the released model change</figcaption></figure>
         <div class="hint" id="seesNote">Run an experiment with the logistic regression or MLP model. Each picture shows one slice of an update as a 28 × 28 image: <span style="color:#c0392b">red</span> = weights pushed up, <span style="color:#2f6fde">blue</span> = pushed down. The first two use the same colour scale, so you can compare how much noise was added.</div>
+      </div>
+    </section>
+
+    <section aria-labelledby="inv-h" aria-live="polite">
+      <h2 id="inv-h">The server's reconstruction attack</h2>
+      <p id="invSummary" class="hint">Tick “Server tries to rebuild client images” in the Privacy panel and run. The server will try to rebuild one client's private training images from the update it receives.</p>
+      <div class="inv-grid">
+        <div class="inv-label">Client's private images<br><span class="hint">(the server never gets these: shown only so you can compare)</span></div>
+        <div id="invTruth" class="inv-row"></div>
+        <div class="inv-label">What the server rebuilt<br><span class="hint">from the update it received</span></div>
+        <div id="invRec" class="inv-row"></div>
       </div>
     </section>
 
@@ -288,7 +322,7 @@
     <section>
       <h2>Runs</h2>
       <table>
-        <thead><tr><th>Run</th><th>Settings</th><th>Final accuracy</th><th>Attack success</th><th>Attackers caught</th><th>Seconds per round</th><th>Backend</th></tr></thead>
+        <thead><tr><th>Run</th><th>Settings</th><th>Final accuracy</th><th>Attack success</th><th>Attackers caught</th><th>Images rebuilt</th><th>Seconds per round</th><th>Backend</th></tr></thead>
         <tbody id="runsBody"></tbody>
       </table>
     </section>

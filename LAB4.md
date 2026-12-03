@@ -68,10 +68,10 @@ learning rate 0.1, 1 local epoch, S = 0.5, δ = 10⁻⁵, seed 42.
 
 | Privacy | σ | ε spent | Final accuracy |
 | --- | --- | --- | --- |
-| None | — | — | 76.7% |
-| Central DP | 0.5 | 23.0 | 79.1% |
+| None | — | — | 76.8% |
+| Central DP | 0.5 | 23.0 | 79.2% |
 | Central DP | 1 | 4.85 | 78.4% |
-| Local DP | 1 | 18.3 (worst-case client) | 24.0% |
+| Local DP | 1 | 18.3 (worst-case client) | 23.8% |
 
 With a budget of ε = 3 and σ = 1, training stopped after **5 rounds** at ε = 2.90 (15.8% accuracy).
 
@@ -84,7 +84,7 @@ With a budget of ε = 3 and σ = 1, training stopped after **5 rounds** at ε = 
 | 0.5 | 18.7 | 57.5% |
 | 0.8 | 6.70 | 56.8% |
 | 1.2 | 3.01 | 55.3% |
-| 2 | 1.23 | 49.1% |
+| 2 | 1.23 | 49.2% |
 | 4 | 0.48 | 31.3% |
 
 Points worth drawing out:

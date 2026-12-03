@@ -13,17 +13,17 @@ export function createModel(tf, kind, seed) {
     model.add(tf.layers.conv2d({ filters: 16, kernelSize: 5, activation: 'relu', kernelInitializer: init() }));
     model.add(tf.layers.maxPooling2d({ poolSize: 2 }));
     model.add(tf.layers.flatten());
-    model.add(tf.layers.dense({ units: 10, activation: 'softmax', kernelInitializer: init() }));
+    model.add(tf.layers.dense({ units: 10, kernelInitializer: init() })); // outputs logits
   } else if (kind === 'logreg') {
     // Logistic regression: one weight per pixel per digit (7,850 numbers). Small models need
     // much less noise for the same privacy, which is why DP experiments often start here.
-    model.add(tf.layers.dense({ units: 10, activation: 'softmax', inputShape: [IMAGE_SIZE], kernelInitializer: init() }));
+    model.add(tf.layers.dense({ units: 10, inputShape: [IMAGE_SIZE], kernelInitializer: init() })); // outputs logits
   } else {
     model.add(tf.layers.dense({ units: 128, activation: 'relu', inputShape: [IMAGE_SIZE], kernelInitializer: init() }));
-    model.add(tf.layers.dense({ units: 10, activation: 'softmax', kernelInitializer: init() }));
+    model.add(tf.layers.dense({ units: 10, kernelInitializer: init() })); // outputs logits
   }
-  // Compiled only so model.evaluate() can report loss and accuracy; training uses our own loop below.
-  model.compile({ optimizer: 'sgd', loss: 'categoricalCrossentropy', metrics: ['accuracy'] });
+  // The last layer outputs raw scores (logits). The loss applies softmax internally, which keeps the
+  // gradient non-zero even when the model is very confident (a clipped-probability loss would not).
   return model;
 }
 
@@ -64,8 +64,8 @@ export async function trainClient(tf, model, optimizer, globalWeights, x, y, num
       const cost = optimizer.minimize(() => {
         const xb = xs.slice([start, 0], [size, IMAGE_SIZE]);
         const yb = ys.slice([start, 0], [size, numClasses]);
-        const preds = model.apply(xb, { training: true });
-        const ce = tf.metrics.categoricalCrossentropy(yb, preds).mean();
+        const logits = model.apply(xb, { training: true });
+        const ce = tf.losses.softmaxCrossEntropy(yb, logits);
         if (!anchors) return ce;
         dataLoss = tf.keep(ce.clone());
         const prox = tf.addN(vars.map((v, i) => tf.sum(tf.square(tf.sub(v, anchors[i])))));
@@ -89,7 +89,12 @@ export async function trainClient(tf, model, optimizer, globalWeights, x, y, num
 /** Evaluate the global model on the test set. Returns { loss, accuracy }. */
 export function evaluate(tf, model, globalWeights, testTensors) {
   setWeights(tf, model, globalWeights);
-  const [lossT, accT] = model.evaluate(testTensors.xs, testTensors.ys, { batchSize: 512 });
+  const [lossT, accT] = tf.tidy(() => {
+    const logits = model.predict(testTensors.xs, { batchSize: 512 });
+    const loss = tf.losses.softmaxCrossEntropy(testTensors.ys, logits);
+    const acc = logits.argMax(1).equal(testTensors.ys.argMax(1)).toFloat().mean();
+    return [loss, acc];
+  });
   const result = { loss: lossT.dataSync()[0], accuracy: accT.dataSync()[0] };
   tf.dispose([lossT, accT]);
   return result;

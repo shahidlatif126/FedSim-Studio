@@ -3,6 +3,7 @@
 //   Local DP: each client clips and adds Gaussian noise itself, before anything leaves the device.
 // The accountant uses Rényi DP (RDP) of the sampled Gaussian mechanism, converted to (ε, δ).
 // It is checked against Google's dp-accounting library in the self-tests.
+import { makeRng } from './fl-core.js';
 
 export const PRIVACY = {
   none: { name: 'No privacy', explain: '' },
@@ -112,4 +113,34 @@ export function dpFedAvg(updates, S, sigma, rng) {
   const noisy = addGaussianNoise(sum, sigma * S, rng);
   for (let j = 0; j < d; j++) noisy[j] /= m;
   return { delta: noisy, flagged };
+}
+
+/** A per-pair seed that both clients of the pair can compute (they agreed on it in advance). */
+function pairSeed(roundSeed, a, b) {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  return (Math.imul(roundSeed + 1, 2654435761) ^ Math.imul(lo + 1, 40503) ^ Math.imul(hi + 1, 2246822519)) >>> 0;
+}
+
+/**
+ * Secure aggregation by pairwise masking (the core idea of Bonawitz et al. 2017).
+ * Every pair of clients (i, j) shares a random mask r_ij: i adds it, j subtracts it. Each masked
+ * update looks like random noise, but when the server adds them all up the masks cancel and
+ * only the SUM of the real updates remains. ids = the clients' ids (they decide the shared masks).
+ * Uses 64-bit floats so the masks cancel to within rounding error.
+ * (Real systems also handle clients that drop out, using secret sharing; that part is not simulated.)
+ * Returns { masked: Float64Array[], sum: Float64Array }.
+ */
+export function secureAggregate(updates, ids, roundSeed, maskScale = 10) {
+  const m = updates.length, d = updates[0].length;
+  const masked = updates.map((u) => Float64Array.from(u));
+  for (let a = 0; a < m; a++) {
+    for (let b = a + 1; b < m; b++) {
+      const rng = makeRng(pairSeed(roundSeed, ids[a], ids[b]));
+      const ma = masked[a], mb = masked[b];
+      for (let j = 0; j < d; j++) { const r = (rng() * 2 - 1) * maskScale; ma[j] += r; mb[j] -= r; }
+    }
+  }
+  const sum = new Float64Array(d);
+  masked.forEach((v) => { for (let j = 0; j < d; j++) sum[j] += v[j]; });
+  return { masked, sum };
 }

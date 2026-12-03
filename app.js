@@ -2,7 +2,9 @@
 import { makeRng, shuffle, partitionIID, partitionDirichlet, classCounts, heterogeneityScore, sampleClients, flatten, unflatten, pca2 } from './fl-core.js';
 import { ATTACKS, chooseAttackers, flipLabels, poisonBackdoor, stampTrigger, craftUpdate } from './attacks.js';
 import { DEFENSES, aggregate, detectionStats, norm } from './defenses.js';
-import { PRIVACY, computeEpsilon, localDp, dpFedAvg } from './privacy.js';
+import { PRIVACY, computeEpsilon, localDp, dpFedAvg, secureAggregate, clipToNorm, addGaussianNoise } from './privacy.js';
+import { reconstruct, matchImages, layerInfo } from './inversion.js';
+import { CONFIG_KEYS, encodeConfig, decodeConfig } from './config.js';
 import { loadMnist, makeSynthetic, gatherRows } from './data.js';
 import { createModel, getWeights, trainClient, evaluate, makeTestTensors, chooseBackend, targetRate } from './fl-train.js';
 import { IMAGE_SIZE } from './data.js';
@@ -46,6 +48,7 @@ function readConfig() {
     defense: $('defense').value, trim: num('trim'), krumF: num('krumF'), clipTau: num('clipTau'),
     privacy: $('privacy').value, clipS: num('clipS'), sigma: num('sigma'), delta: num('delta'),
     epsTarget: num('epsTarget'), stopAtBudget: $('stopAtBudget').checked,
+    secagg: $('secagg').checked, invert: $('invert').checked,
     speed: $('speed').value, stepMode: $('stepMode').checked,
   };
 }
@@ -144,7 +147,7 @@ function drawHeatmap(counts) {
 function addRunRow(run, i) {
   const tr = document.createElement('tr');
   tr.innerHTML = `<td><span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span>${i + 1}</td>
-    <td>${run.label}</td><td class="acc">—</td><td class="asr">—</td><td class="caught">—</td><td class="spr">—</td><td>${run.backend}</td>`;
+    <td>${run.label}</td><td class="acc">—</td><td class="asr">—</td><td class="caught">—</td><td class="leak">—</td><td class="spr">—</td><td>${run.backend}</td>`;
   $('runsBody').appendChild(tr);
   return tr;
 }
@@ -262,7 +265,7 @@ function drawUpdateImage(id, img, scale) {
     ctx.fillRect((j % 28) * px, Math.floor(j / 28) * px, Math.ceil(px), Math.ceil(px));
   }
 }
-function showServerView(modelKind, client, raw, received, released, privacy, sigma) {
+function showServerView(modelKind, client, raw, received, released, privacy, sigma, secagg = false) {
   const a = imageSlice(raw, modelKind);
   if (!a) { ['seeRaw', 'seeRecv', 'seeRel'].forEach((id) => drawUpdateImage(id, null)); $('seesNote').textContent = 'This view needs the logistic regression or MLP model.'; return; }
   const b = imageSlice(received, modelKind, a.unit), c = imageSlice(released, modelKind, a.unit);
@@ -272,13 +275,57 @@ function showServerView(modelKind, client, raw, received, released, privacy, sig
   drawUpdateImage('seeRel', c.img);
   const what = modelKind === 'logreg' ? `weights for digit ${a.unit}` : `incoming weights of hidden unit ${a.unit + 1}`;
   $('capRaw').textContent = `Client ${client + 1} computed (${what})`;
-  $('capRecv').textContent = privacy === 'local' ? `Server receives: clipped + noise (σ = ${sigma})` : 'Server receives: exactly the same';
+  $('capRecv').textContent = secagg ? 'Server receives: masked (looks random)' : privacy === 'local' ? `Server receives: clipped + noise (σ = ${sigma})` : 'Server receives: exactly the same';
   $('capRel').textContent = privacy === 'central' ? `Released: average + noise (σ = ${sigma})` : 'Released: the average of all clients';
-  $('seesNote').innerHTML = privacy === 'local'
+  $('seesNote').innerHTML = secagg
+    ? 'With <b>secure aggregation</b> each upload is hidden under random masks. The server can only work out the <i>sum</i> of all updates in the round (right).' + (privacy === 'central' ? ' Combined with central DP, each client adds a small share of the noise (distributed DP), so even the sum is noisy.' : '')
+    : privacy === 'local'
     ? 'With <b>local DP</b> the server only ever gets the noisy version: it no longer has to be trusted.'
     : privacy === 'central'
       ? 'With <b>central DP</b> the server still sees the raw update (middle). Noise is added only to what is released, so the server must be trusted.'
       : 'With <b>no privacy</b> the server sees each client\u2019s raw update. On MNIST these often look like pieces of digits: updates can leak what the client\u2019s data looks like.';
+}
+
+/** Split a flat array of images into up to `max` separate 784-pixel images. */
+function chunkImages(flat, max) {
+  const n = Math.min(max, Math.floor(flat.length / IMAGE_SIZE));
+  return Array.from({ length: n }, (_, i) => flat.slice(i * IMAGE_SIZE, (i + 1) * IMAGE_SIZE));
+}
+function grayCanvas(img, caption) {
+  const fig = document.createElement('figure');
+  const c = document.createElement('canvas'); c.width = 28; c.height = 28;
+  if (img) {
+    const ctx = c.getContext('2d'), data = ctx.createImageData(28, 28);
+    for (let j = 0; j < 784; j++) {
+      const v = Math.round(255 * Math.min(1, Math.max(0, img[j])));
+      data.data.set([v, v, v, 255], j * 4);
+    }
+    ctx.putImageData(data, 0, 0);
+  }
+  fig.appendChild(c);
+  const cap = document.createElement('figcaption'); cap.textContent = caption; fig.appendChild(cap);
+  return fig;
+}
+/** Run the server's reconstruction attack and draw private images next to the best reconstructions. */
+function runInversion(modelKind, target, truths, ctx) {
+  const tRow = $('invTruth'), rRow = $('invRec');
+  tRow.innerHTML = ''; rRow.innerHTML = '';
+  if (!layerInfo(modelKind)) { $('invSummary').textContent = 'This attack needs the logistic regression or MLP model (the CNN starts with a convolution).'; return null; }
+  if (!target || !truths.length) return null;
+  const cands = reconstruct(target, modelKind, 32);
+  const m = matchImages(cands, truths);
+  const show = Math.min(8, truths.length);
+  for (let i = 0; i < show; i++) {
+    const mt = m.matches[i];
+    tRow.appendChild(grayCanvas(truths[i], `image ${i + 1}`));
+    rRow.appendChild(grayCanvas(mt.index >= 0 ? cands[mt.index].img : null, mt.index < 0 ? 'nothing' : mt.psnr >= 99 ? 'exact' : `${mt.psnr.toFixed(1)} dB`));
+  }
+  const who = ctx.secagg ? `the combined update of ${ctx.clients} clients` : `client ${ctx.client + 1}'s update`;
+  const extra = truths.length > show ? ` (showing ${show})` : '';
+  $('invSummary').innerHTML = `Round ${ctx.round}: attacking ${who}, the server rebuilt <b>${m.recovered} of ${truths.length}</b> private images${extra} at 20 dB or better (recognisable). Best match: ${m.best >= 99 ? 'exact copy' : m.best.toFixed(1) + ' dB'}.`
+    + (ctx.privacy === 'central' && !ctx.secagg ? ' Central DP adds noise only to the released model, so the server still sees the raw update.' : '')
+    + (m.recovered === 0 ? ' The attack failed this round.' : '');
+  return { recovered: m.recovered, total: truths.length, best: m.best };
 }
 
 // ---------- client inspector ----------
@@ -309,7 +356,8 @@ $('inspectSel').addEventListener('change', renderInspector);
 async function run(overrides = {}) {
   const cfg = { ...readConfig(), ...overrides };
   if (cfg.numClients < 2 || cfg.numClients > 1000) return setStatus('Clients must be between 2 and 1000.');
-  if (cfg.numClients > cfg.trainSize / 5) return setStatus(`With ${cfg.trainSize} training samples, use at most ${Math.floor(cfg.trainSize / 5)} clients (5 samples each).`);
+  if (cfg.numClients > cfg.trainSize) return setStatus(`With ${cfg.trainSize} training samples, use at most ${cfg.trainSize} clients (1 sample each).`);
+  if (cfg.partition !== 'iid' && cfg.numClients > cfg.trainSize / 10) return setStatus(`Non-IID splits need at least 10 samples per client: use at most ${Math.floor(cfg.trainSize / 10)} clients.`);
   stopRequested = false;
   $('runBtn').disabled = true; $('stopBtn').disabled = false; $('clearBtn').disabled = true;
   let model = null, test = null, optimizer = null, attackTest = null;
@@ -323,7 +371,9 @@ async function run(overrides = {}) {
     const mu = cfg.algorithm === 'fedprox' ? cfg.mu : 0;
     const attack = centralized ? 'none' : cfg.attack;
     const privacy = centralized ? 'none' : cfg.privacy;
-    const defense = centralized || privacy === 'central' ? 'none' : cfg.defense;
+    const secagg = !centralized && cfg.secagg;
+    const defense = centralized || privacy === 'central' || secagg ? 'none' : cfg.defense;
+    if (secagg && cfg.defense !== 'none') log('Note: secure aggregation hides individual updates, so the robust defense cannot run. Defense switched off for this run.');
     const noiseRng = makeRng(cfg.seed + 31);
     if (privacy === 'central' && cfg.defense !== 'none') log('Note: Central DP replaces the defense setting (DP-FedAvg clips and adds noise itself).');
 
@@ -363,12 +413,12 @@ async function run(overrides = {}) {
     const algLabel = centralized ? 'Centralized' : cfg.algorithm === 'fedprox' ? `FedProx μ=${mu}` : 'FedAvg';
     const attackLabel = attack === 'none' ? '' : `, ${ATTACKS[attack].name} (${attackers.size} attacker${attackers.size === 1 ? '' : 's'}, strength ${cfg.attackScale})`;
     const defenseLabel = defense === 'none' ? '' : `, defense: ${DEFENSES[defense].name}`;
-    const privacyLabel = privacy === 'none' ? '' : `, ${privacy === 'central' ? 'Central' : 'Local'} DP σ=${cfg.sigma} S=${cfg.clipS}`;
+    const privacyLabel = (privacy === 'none' ? '' : `, ${privacy === 'central' ? 'Central' : 'Local'} DP σ=${cfg.sigma} S=${cfg.clipS}`) + (secagg ? ', secure aggregation' : '');
     const runInfo = {
       label: centralized
         ? `${data.name}, Centralized baseline, ${cfg.model.toUpperCase()}, E=${cfg.epochs}, seed ${cfg.seed}`
         : `${data.name}, ${cfg.model.toUpperCase()}, ${algLabel}, ${splitLabel}, ${cfg.numClients} clients × ${cfg.fraction}${privacyLabel}${attackLabel}${defenseLabel}, seed ${cfg.seed}`,
-      algorithm: cfg.algorithm, mu, attack, defense, attackers, privacy, sigma: cfg.sigma, eps: [], rounds: cfg.rounds, backend, heterogeneity: h, counts,
+      algorithm: cfg.algorithm, mu, attack, defense, attackers, privacy, sigma: cfg.sigma, eps: [], secagg, leak: [], rounds: cfg.rounds, backend, heterogeneity: h, counts,
       points: [], drift: [], asr: [], detections: [], secondsPerRound: [],
       clientHistory: Array.from({ length: numClients }, () => []),
     };
@@ -413,7 +463,7 @@ async function run(overrides = {}) {
     for (let r = 1; r <= cfg.rounds; r++) {
       if (stopRequested) { log('Stopped by user.'); break; }
       const t0 = performance.now();
-      const ctx = { selected: 0, total: numClients, epochs: cfg.epochs, mu, accuracy: null, attackText, localDpText,
+      const ctx = { selected: 0, total: numClients, epochs: cfg.epochs, mu, accuracy: null, attackText, localDpText, secagg,
         defenseName: privacy === 'central' ? 'DP-FedAvg' : DEFENSES[defense].name,
         defenseText: privacy === 'central' ? PRIVACY.central.explain : DEFENSES[defense].explain };
       flow.setServerText(`Round ${r}`);
@@ -437,7 +487,8 @@ async function run(overrides = {}) {
       // Step 3: local training on each selected client (attackers misbehave here)
       const gFlat = flatten(globalWeights);
       const updates = [], sizes = [], honestNorms = [];
-      const view = { client: null, raw: null, received: null }; let viewSet = false;
+      const view = { client: null, raw: null, received: null, images: null }; let viewSet = false;
+      const roundImages = []; // private images of the honest clients this round (only for the comparison panel)
       await flow.phase('train', ctx, async () => {
         for (const c of selected) {
           if (stopRequested) break;
@@ -461,7 +512,8 @@ async function run(overrides = {}) {
             if (bad && attack === 'backdoor' && cfg.attackScale !== 1) update = craftUpdate('boost', update, cfg.attackScale, attackRng);
           }
           if (!bad) honestNorms.push(norm(update));
-          if (!bad && !viewSet && !centralized) { view.client = c; view.raw = update; viewSet = true; }
+          if (!bad && !viewSet && !centralized) { view.client = c; view.raw = update; view.images = x; viewSet = true; }
+          if (!bad && cfg.invert) for (let i = 0; i < y.length && roundImages.length < 64; i++) roundImages.push(x.slice(i * IMAGE_SIZE, (i + 1) * IMAGE_SIZE));
           if (!bad && privacy === 'local') update = localDp(update, cfg.clipS, cfg.sigma, noiseRng).v; // noise added on the device
           if (view.client === c && viewSet && !view.received) view.received = update;
           const size = norm(update);
@@ -479,9 +531,26 @@ async function run(overrides = {}) {
       await flow.phase('aggregate', ctx, async () => {
         const norms = updates.map(norm).sort((p, q) => p - q);
         const autoTau = 2 * norms[Math.floor(norms.length / 2)]; // auto: twice the median update size
-        const res = privacy === 'central'
-          ? dpFedAvg(updates, cfg.clipS, cfg.sigma, noiseRng)
-          : aggregate(defense, updates, sizes, { trim: cfg.trim, f: cfg.krumF, clip: cfg.clipTau > 0 ? cfg.clipTau : autoTau });
+        let res;
+        if (secagg) {
+          // Clients pre-scale their update (by data share) and mask it. With central DP the server can
+          // no longer clip or add noise to individual updates, so the clients do it ("distributed DP"):
+          // each clips to S and adds a noise share of σ·S/√m, so the SUM carries the full σ·S of noise
+          // and the server never sees a noise-free sum.
+          const total = sizes.reduce((p, q) => p + q, 0), m = updates.length;
+          const prepared = updates.map((u, k) => privacy === 'central'
+            ? addGaussianNoise(clipToNorm(u, cfg.clipS).v, (cfg.sigma * cfg.clipS) / Math.sqrt(m), noiseRng).map((v) => v / m)
+            : u.map((v) => (v * sizes[k]) / total));
+          const sa = secureAggregate(prepared, selected, cfg.seed * 1000 + r);
+          const delta = Float32Array.from(sa.sum);
+          res = { delta, flagged: new Array(updates.length).fill(false) };
+          const vi = selected.indexOf(view.client);
+          if (vi >= 0) view.received = Float32Array.from(sa.masked[vi]);
+        } else {
+          res = privacy === 'central'
+            ? dpFedAvg(updates, cfg.clipS, cfg.sigma, noiseRng)
+            : aggregate(defense, updates, sizes, { trim: cfg.trim, f: cfg.krumF, clip: cfg.clipTau > 0 ? cfg.clipTau : autoTau });
+        }
         view.released = res.delta;
         flagged = res.flagged;
         globalWeights = unflatten(gFlat.map((v, j) => v + res.delta[j]), globalWeights);
@@ -505,10 +574,21 @@ async function run(overrides = {}) {
         runInfo.eps.push({ round: r, value: e });
         updateMeter(e, cfg.epsTarget);
       }
-      if (view.raw) showServerView(cfg.model, view.client, view.raw, view.received || view.raw, view.released, privacy, cfg.sigma);
+      if (view.raw) showServerView(cfg.model, view.client, view.raw, view.received || view.raw, view.released, privacy, cfg.sigma, secagg);
+      if (cfg.invert && view.raw) {
+        // The server attacks what it actually has: one client's update, or only the sum under secure aggregation.
+        const target = secagg ? view.released : (view.received || view.raw);
+        const truths = secagg ? roundImages : chunkImages(view.images, 16);
+        const leak = runInversion(cfg.model, target, truths, { secagg, privacy, client: view.client, clients: selected.length, round: r });
+        if (leak) {
+          runInfo.leak.push({ round: r, ...leak });
+          row.querySelector('.leak').textContent = `${leak.recovered} / ${leak.total}`;
+        }
+      }
 
       // Update map + defense decisions
-      if (!centralized && updates.length > 60) drawMap(null, `Map skipped: ${updates.length} clients per round (limit 60, to keep rounds fast)`);
+      if (secagg) drawMap(null, 'Secure aggregation: the server only sees masked updates, so there is no map');
+      else if (!centralized && updates.length > 60) drawMap(null, `Map skipped: ${updates.length} clients per round (limit 60, to keep rounds fast)`);
       else if (!centralized) {
         const proj = pca2(updates);
         drawMap(selected.map((c, k) => ({ id: c, x: proj[k][0], y: proj[k][1], attacker: attackers.has(c), flagged: flagged[k] })));
@@ -559,6 +639,7 @@ $('clearBtn').addEventListener('click', () => {
   $('inspector').textContent = 'Run an experiment, then click a client in the round view.';
   $('defenseBody').innerHTML = ''; drawMap(null); updateMeter(null);
   ['seeRaw', 'seeRecv', 'seeRel'].forEach((id) => drawUpdateImage(id, null));
+  $('invTruth').innerHTML = ''; $('invRec').innerHTML = '';
   drawCharts(); setStatus('Results cleared.');
 });
 $('speed').addEventListener('change', () => flow.setSpeed($('speed').value));
@@ -599,17 +680,16 @@ drawMap(null);
 
 // One-click starting settings for each lab (the dataset choice is left alone).
 const PRESETS = {
-  lab1: { model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'iid', fraction: 1, rounds: 10, epochs: 1, batch: 32, lr: 0.1, attack: 'none', defense: 'none', privacy: 'none', speed: 'normal' },
-  lab2: { model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'dirichlet', alpha: 0.1, fraction: 1, rounds: 8, epochs: 5, batch: 32, lr: 0.1, mu: 0.1, attack: 'none', defense: 'none', privacy: 'none', speed: 'off' },
-  lab3: { model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'iid', fraction: 1, rounds: 10, epochs: 1, batch: 32, lr: 0.1, attack: 'backdoor', defense: 'none', privacy: 'none', speed: 'off' },
-  lab4: { model: 'logreg', algorithm: 'fedavg', numClients: 1000, partition: 'iid', fraction: 0.1, rounds: 30, epochs: 1, batch: 32, lr: 0.1, attack: 'none', defense: 'none', privacy: 'central', clipS: 0.5, sigma: 1, delta: 0.00001, epsTarget: 8, speed: 'off' },
+  lab1: { trainSize: 10000, model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'iid', fraction: 1, rounds: 10, epochs: 1, batch: 32, lr: 0.1, attack: 'none', defense: 'none', privacy: 'none', speed: 'normal' },
+  lab2: { trainSize: 10000, model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'dirichlet', alpha: 0.1, fraction: 1, rounds: 8, epochs: 5, batch: 32, lr: 0.1, mu: 0.1, attack: 'none', defense: 'none', privacy: 'none', speed: 'off' },
+  lab3: { trainSize: 10000, model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'iid', fraction: 1, rounds: 10, epochs: 1, batch: 32, lr: 0.1, attack: 'backdoor', defense: 'none', privacy: 'none', speed: 'off' },
+  lab5: { trainSize: 1000, model: 'logreg', algorithm: 'fedavg', numClients: 1000, partition: 'iid', fraction: 0.01, rounds: 5, epochs: 1, batch: 32, lr: 0.1, attack: 'none', defense: 'none', privacy: 'none', clipS: 0.5, sigma: 1, delta: 0.00001, epsTarget: 0, secagg: false, invert: true, speed: 'normal' },
+  lab4: { trainSize: 10000, model: 'logreg', algorithm: 'fedavg', numClients: 1000, partition: 'iid', fraction: 0.1, rounds: 30, epochs: 1, batch: 32, lr: 0.1, attack: 'none', defense: 'none', privacy: 'central', clipS: 0.5, sigma: 1, delta: 0.00001, epsTarget: 8, speed: 'off' },
 };
 $('preset').addEventListener('change', () => {
   const p = PRESETS[$('preset').value];
   if (!p) return;
-  Object.entries(p).forEach(([k, v]) => { $(k).value = String(v); });
-  $('stepMode').checked = false;
-  ['algorithm', 'partition', 'attack', 'defense', 'privacy', 'speed'].forEach((id) => $(id).dispatchEvent(new Event('change')));
+  applySettings({ secagg: false, invert: false, ...p, stepMode: false });
   setStatus(`Loaded ${$('preset').selectedOptions[0].textContent}. Press Run.`);
 });
 
@@ -638,3 +718,64 @@ $('sweepBtn').addEventListener('click', async () => {
 });
 if (!tf) setStatus('Error: TensorFlow.js did not load. Check your internet connection and reload.');
 drawCharts();
+
+
+// ---------- share links, saved settings, results CSV ----------
+function currentSettings() {
+  const out = {};
+  CONFIG_KEYS.forEach((k) => { const el = $(k); if (el) out[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value; });
+  return out;
+}
+function applySettings(obj) {
+  Object.entries(obj).forEach(([k, v]) => {
+    const el = $(k);
+    if (!el || !CONFIG_KEYS.includes(k)) return;
+    if (el.type === 'checkbox') el.checked = Boolean(v); else el.value = String(v);
+  });
+  // let the panels show/hide the right inputs (without resetting the values just loaded)
+  const keepScale = $('attackScale').value, keepFrac = $('attackFrac').value;
+  ['algorithm', 'partition', 'attack', 'defense', 'privacy', 'speed', 'stepMode'].forEach((id) => $(id).dispatchEvent(new Event('change')));
+  if ('attackScale' in obj) $('attackScale').value = keepScale;
+  if ('attackFrac' in obj) $('attackFrac').value = keepFrac;
+}
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const link = document.createElement('a'); link.href = url; link.download = name;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$('shareBtn').addEventListener('click', async () => {
+  const url = `${location.origin}${location.pathname}?s=${encodeConfig(currentSettings())}`;
+  try { await navigator.clipboard.writeText(url); $('shareNote').textContent = 'Link copied. Anyone who opens it gets these exact settings.'; }
+  catch (e) { $('shareNote').textContent = 'Copy this link: ' + url; }
+});
+$('saveBtn').addEventListener('click', () => download('fedsim-settings.json', JSON.stringify(currentSettings(), null, 2), 'application/json'));
+$('loadBtn').addEventListener('click', () => $('loadFile').click());
+$('loadFile').addEventListener('change', async () => {
+  const f = $('loadFile').files[0];
+  if (!f) return;
+  try {
+    const obj = JSON.parse(await f.text());
+    applySettings(decodeConfig(encodeConfig(obj))); // same filtering as share links
+    setStatus(`Loaded settings from ${f.name}. Press Run.`);
+  } catch (e) { setStatus('Could not read that settings file.'); }
+  $('loadFile').value = '';
+});
+$('csvBtn').addEventListener('click', () => {
+  if (!runs.length) return setStatus('No results yet: run an experiment first.');
+  const q = (s) => `"${String(s).replace(/"/g, '""')}"`;
+  const lines = ['run,settings,round,accuracy,loss,attack_success,epsilon,client_drift,images_rebuilt,images_total'];
+  runs.forEach((run, i) => run.points.forEach((p) => {
+    const f = (arr) => arr.find((d) => d.round === p.round);
+    const asr = f(run.asr), eps = f(run.eps), drift = f(run.drift), leak = (run.leak || []).find((d) => d.round === p.round);
+    lines.push([i + 1, q(run.label), p.round, p.accuracy.toFixed(4), p.loss.toFixed(4), asr ? asr.value.toFixed(4) : '',
+      eps ? eps.value.toFixed(4) : '', drift ? drift.value.toFixed(4) : '', leak ? leak.recovered : '', leak ? leak.total : ''].join(','));
+  }));
+  download('fedsim-results.csv', lines.join('\n'), 'text/csv');
+});
+// Open a share link: ?s=<settings>
+const shared = new URLSearchParams(location.search).get('s');
+if (shared) {
+  try { applySettings(decodeConfig(shared)); setStatus('Loaded settings from the share link. Press Run.'); }
+  catch (e) { setStatus('This share link is damaged: using the default settings.'); }
+}

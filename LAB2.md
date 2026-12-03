@@ -31,7 +31,8 @@ Settings: Non-IID α = 0.1, Local epochs = **5**, Rounds = 8, Animation = Off, S
 
 - Q4. Compare the drift chart. Which run drifts most? Why does training on only a few digits
   pull a client's model away from the others?
-- Q5. Compare the accuracy curves. Which federated run is smoothest? Which learns slowest?
+- Q5. Compare the accuracy curves. Which federated run is fastest early on? Which is smoothest?
+  Which learns slowest?
 - Q6. μ = 1 has the lowest drift but learns badly. Explain this trade-off in one sentence.
 - Q7. How far is the best federated run from the centralized baseline? What does centralized
   training give up that FL protects?
@@ -50,17 +51,21 @@ Use the same **seed** when you compare, so the only difference is the variable y
 
 On the *Synthetic (offline)* dataset with the Part B settings (seed 42), we measured:
 
-| Run | Accuracy at round 4 | Accuracy at round 8 | Drift in round 1 |
-| --- | --- | --- | --- |
-| FedAvg | 92.5% | 100% | 2.86 |
-| FedProx μ = 0.1 | 97.9% | 99.2% | 2.09 |
-| FedProx μ = 1 | 31.5% | 61.4% | 0.73 |
-| Centralized (E = 1) | 100% | 100% | — |
+| Run | Round 2 | Round 3 | Round 4 | Round 8 | Drift in round 1 |
+| --- | --- | --- | --- | --- | --- |
+| FedAvg | 86.2% | 77.6% | 95.2% | 100% | 3.05 |
+| FedProx μ = 0.1 | 57.2% | 74.8% | 93.1% | 99.8% | 2.17 |
+| FedProx μ = 1 | 21.4% | 36.6% | 28.7% | 69.1% | 0.81 |
+| Centralized (E = 1) | 100% | 100% | 100% | 100% | — |
 
 Expected lessons:
 
-- FedAvg dips at round 3, while FedProx μ = 0.1 climbs steadily.
-- μ = 1 cuts drift by about 4× but holds clients so tightly that they barely learn.
+- **FedAvg is fast but unstable:** it jumps to 86% in round 2, then *drops* to 78% in round 3
+  as clients trained on different digits pull the model apart.
+- **FedProx μ = 0.1 trades speed for stability:** it climbs every single round with about 30%
+  less drift, but is slightly behind FedAvg early on. That is the classic FedProx trade-off.
+- **μ = 1 is too strong:** it cuts drift by almost 4× but holds clients so tightly that they
+  barely learn (69% after 8 rounds).
 - With only 1 local epoch, drift is smaller and FedProx shows little or no benefit. That is
   part of the lesson: FedProx matters when clients train a lot locally on skewed data.
 

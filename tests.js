@@ -3,7 +3,9 @@
 import { makeRng, shuffle, sampleDirichlet, partitionIID, partitionDirichlet, classCounts, heterogeneityScore, sampleClients, fedAvg, l2Distance, clientDrift, flatten, unflatten, pca2 } from './fl-core.js';
 import { chooseAttackers, flipLabels, stampTrigger, poisonBackdoor, craftUpdate, TRIGGER_PIXELS } from './attacks.js';
 import { aggregate, detectionStats, norm } from './defenses.js';
-import { computeEpsilon, rdpSampledGaussian, clipToNorm, addGaussianNoise, localDp, dpFedAvg } from './privacy.js';
+import { computeEpsilon, rdpSampledGaussian, clipToNorm, addGaussianNoise, localDp, dpFedAvg, secureAggregate } from './privacy.js';
+import { reconstruct, psnr, matchImages, corr } from './inversion.js';
+import { encodeConfig, decodeConfig } from './config.js';
 
 const near = (a, b, tol = 1e-6) => Math.abs(a - b) <= tol;
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
@@ -203,6 +205,43 @@ export const tests = [
     const ratio = norm(localAvg) / norm(central); // theory: sqrt(m) = 10
     assert(ratio > 8 && ratio < 12, 'ratio ' + ratio.toFixed(2));
   }],
+  // ----- v0.5: gradient inversion, secure aggregation, share links -----
+  ['Inversion recovers an image exactly from a hand-built update (W[:,k] = c·x, b = c)', () => {
+    const x = Float32Array.from({ length: 784 }, (_, j) => (j % 29) / 29);
+    const u = new Float32Array(784 * 10 + 10);
+    [0.5, -2, 0.01].forEach((c, k) => { for (let j = 0; j < 784; j++) u[j * 10 + k] = c * x[j]; u[7840 + k] = c; });
+    const cands = reconstruct(u, 'logreg');
+    assert(cands.length === 1, 'duplicates should collapse to 1 candidate, got ' + cands.length);
+    assert(psnr(cands[0].img, x) === 99, 'not exact: ' + psnr(cands[0].img, x));
+  }],
+  ['PSNR: identical = 99 (exact), all-wrong 0/1 images = 0 dB', () => {
+    const a = new Float32Array(784).fill(1), b = new Float32Array(784);
+    assert(psnr(a, a) === 99 && near(psnr(b, a), 0, 1e-9), 'psnr wrong');
+  }],
+  ['Matching counts an image as recovered only at 20 dB or more', () => {
+    const t = Float32Array.from({ length: 784 }, (_, j) => (j % 7) / 7);
+    const noisy = t.map((v, j) => v + (j % 2 ? 0.2 : -0.2)); // MSE 0.04 -> about 14 dB
+    const m = matchImages([{ img: t }, { img: noisy }], [t]);
+    assert(m.recovered === 1 && m.matches[0].index === 0, JSON.stringify(m.matches));
+    assert(matchImages([{ img: noisy }], [t]).recovered === 0, 'noisy copy should not count');
+  }],
+  ['Secure aggregation: masks cancel, so the server gets the exact sum', () => {
+    const ups = [Float32Array.of(1, 2, 3), Float32Array.of(-1, 0.5, 2), Float32Array.of(0.25, 0.25, 0.25)];
+    const { sum } = secureAggregate(ups, [4, 9, 17], 123);
+    assert(near(sum[0], 0.25, 1e-9) && near(sum[1], 2.75, 1e-9) && near(sum[2], 5.25, 1e-9), 'sum ' + Array.from(sum));
+  }],
+  ['Secure aggregation: one masked update looks nothing like the real one', () => {
+    const real = Float32Array.from({ length: 2000 }, (_, j) => Math.sin(j / 30));
+    const ups = [real, Float32Array.from(real, (v) => -v), new Float32Array(2000)];
+    const { masked } = secureAggregate(ups, [1, 2, 3], 7);
+    assert(Math.abs(corr(masked[0], real)) < 0.1, 'correlation ' + corr(masked[0], real).toFixed(3));
+  }],
+  ['Share links: settings survive encode then decode; unknown keys are dropped', () => {
+    const cfg = { model: 'logreg', numClients: 1000, sigma: 1.2, secagg: true, evil: '<script>' };
+    const back = decodeConfig(encodeConfig(cfg));
+    assert(back.model === 'logreg' && back.numClients === 1000 && back.sigma === 1.2 && back.secagg === true, JSON.stringify(back));
+    assert(!('evil' in back), 'unknown key kept');
+  }],
 ];
 
 /** Two clients with a simple separable task (class 0 vs class 1). */
@@ -269,7 +308,7 @@ export const tfTests = [
     assert(diff < 1e-4, 'runs differ by ' + diff);
     return 'difference ' + diff.toExponential(1);
   }],
-  ['Under a noise attack, Krum keeps learning while plain FedAvg breaks', async (tf, T) => {
+  ['Under a sign-flipping attack, Krum keeps learning while plain FedAvg breaks', async (tf, T) => {
     const { x, y, n, d } = toyData(15);
     const q = n / 4;
     const parts = [0, 1, 2, 3].map((k) => ({ x: x.slice(k * q * d, (k + 1) * q * d), y: y.slice(k * q, (k + 1) * q) }));
@@ -284,7 +323,7 @@ export const tfTests = [
         for (let k = 0; k < 4; k++) {
           const res = await T.trainClient(tf, model, opt, g, parts[k].x, parts[k].y, 10, 1, 32, 0);
           const u = flatten(res.weights).map((v, j) => v - gFlat[j]);
-          ups.push(k === 3 ? craftUpdate('gaussian', u, 5, rng) : u); // client 4 is the attacker
+          ups.push(k === 3 ? craftUpdate('signflip', u, 10, rng) : u); // client 4 is the attacker: reversed update ×10
         }
         const { delta } = aggregate(method, ups, [q, q, q, q], { f: 1 });
         g = unflatten(gFlat.map((v, j) => v + delta[j]), g);
@@ -295,5 +334,33 @@ export const tfTests = [
     tf.dispose([xs, ys]);
     assert(result.krum > 0.9 && result.krum > result.none + 0.2, `Krum ${(result.krum * 100).toFixed(1)}%, FedAvg ${(result.none * 100).toFixed(1)}%`);
     return `Krum ${(result.krum * 100).toFixed(1)}% vs FedAvg ${(result.none * 100).toFixed(1)}%`;
+  }],
+  ['Gradient inversion: one real training step on 1 image is recovered exactly (logistic regression and MLP)', async (tf, T) => {
+    const { x, y } = toyData(21);
+    const img = x.slice(0, 784), lab = y.slice(0, 1), out = [];
+    for (const kind of ['logreg', 'mlp']) {
+      const model = T.createModel(tf, kind, 6), opt = tf.train.sgd(0.1);
+      const g = T.getWeights(model);
+      const res = await T.trainClient(tf, model, opt, g, img, lab, 10, 3, 32, 0); // 3 local steps, same image
+      const u = flatten(res.weights).map((v, j) => v - flatten(g)[j]);
+      const best = matchImages(reconstruct(u, kind), [img]).best;
+      model.dispose(); opt.dispose();
+      assert(best >= 30, `${kind}: only ${best.toFixed(1)} dB`);
+      out.push(`${kind} ${best >= 99 ? 'exact' : best.toFixed(0) + ' dB'}`);
+    }
+    return out.join(', ');
+  }],
+  ['Local DP noise (σ = 1) defeats the inversion attack', async (tf, T) => {
+    const { x, y } = toyData(22);
+    const img = x.slice(0, 784), lab = y.slice(0, 1);
+    const model = T.createModel(tf, 'logreg', 7), opt = tf.train.sgd(0.1);
+    const g = flatten(T.getWeights(model));
+    const res = await T.trainClient(tf, model, opt, T.getWeights(model), img, lab, 10, 1, 32, 0);
+    const u = flatten(res.weights).map((v, j) => v - g[j]);
+    const noisy = localDp(u, 0.5, 1, makeRng(3)).v;
+    const clean = matchImages(reconstruct(u, 'logreg'), [img]).best, dp = matchImages(reconstruct(noisy, 'logreg'), [img]).best;
+    model.dispose(); opt.dispose();
+    assert(clean >= 30 && dp < 15, `clean ${clean.toFixed(1)} dB, with DP ${dp.toFixed(1)} dB`);
+    return `${clean >= 99 ? 'exact' : clean.toFixed(0) + ' dB'} → ${dp.toFixed(1)} dB with local DP`;
   }],
 ];
