@@ -58,8 +58,7 @@ account to create, and no data leaves the student's computer.
   - save and load settings
   - results downloadable as CSV
   - worksheets with teacher reference values for every lab
-- **Trustworthy:** 51 built-in self-tests (the `tests.html` page) check the maths against
-  hand-computed values and reference implementations.
+
 
 ## The labs
 
