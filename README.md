@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>Launch the simulator:</b> <a href="https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/">https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/</a>
+  <b>Launch the simulator:</b> <a href="[https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/](https://shahidlatif126.github.io/FedSim-Studio/)">https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/</a>
 </p>
 
 <p align="center">Developed by: <b>Shahid Latif</b></p>
@@ -132,6 +132,6 @@ If you use FedSim Studio in teaching or research, please cite:
   author = {Shahid Latif},
   title  = {FedSim Studio: An Interactive Federated Learning Simulator},
   year   = {2026},
-  url    = {https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/}
+  url    = {https://shahidlatif126.github.io/FedSim-Studio/}
 }
 ```
