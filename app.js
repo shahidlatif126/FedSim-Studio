@@ -2,6 +2,7 @@
 import { makeRng, shuffle, partitionIID, partitionDirichlet, classCounts, heterogeneityScore, sampleClients, flatten, unflatten, pca2 } from './fl-core.js';
 import { ATTACKS, chooseAttackers, flipLabels, poisonBackdoor, stampTrigger, craftUpdate } from './attacks.js';
 import { DEFENSES, aggregate, detectionStats, norm } from './defenses.js';
+import { PRIVACY, computeEpsilon, localDp, dpFedAvg } from './privacy.js';
 import { loadMnist, makeSynthetic, gatherRows } from './data.js';
 import { createModel, getWeights, trainClient, evaluate, makeTestTensors, chooseBackend, targetRate } from './fl-train.js';
 import { IMAGE_SIZE } from './data.js';
@@ -16,6 +17,7 @@ const DASHES = [[], [8, 4], [2, 3], [10, 3, 2, 3]];
 const runs = [];          // results of every run in this session (also exposed for automated tests)
 window.flRuns = runs;
 let stopRequested = false;
+let sweepStop = false;
 const dataCache = new Map();
 let inspectRun = null;    // run shown in the client inspector
 
@@ -42,6 +44,9 @@ function readConfig() {
     attack: $('attack').value, attackFrac: num('attackFrac'), sourceClass: num('sourceClass'), targetClass: num('targetClass'),
     poisonFrac: num('poisonFrac'), attackScale: num('attackScale'),
     defense: $('defense').value, trim: num('trim'), krumF: num('krumF'), clipTau: num('clipTau'),
+    privacy: $('privacy').value, clipS: num('clipS'), sigma: num('sigma'), delta: num('delta'),
+    epsTarget: num('epsTarget'), stopAtBudget: $('stopAtBudget').checked,
+    speed: $('speed').value, stepMode: $('stepMode').checked,
   };
 }
 
@@ -102,6 +107,8 @@ function drawCharts() {
   drawLineChart('chart', (r) => r.points.map((p) => ({ x: p.round, y: p.accuracy })), { percent: true });
   drawLineChart('driftChart', (r) => r.drift.map((d) => ({ x: d.round, y: d.value })));
   drawLineChart('asrChart', (r) => r.asr.map((d) => ({ x: d.round, y: d.value })), { percent: true });
+  drawLineChart('epsChart', (r) => r.eps.map((d) => ({ x: d.round, y: d.value })));
+  drawTradeoff();
   $('legend').innerHTML = runs.map((run, i) =>
     `<div><span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span>Run ${i + 1}: ${run.label}</div>`).join('');
 }
@@ -124,7 +131,8 @@ function drawHeatmap(counts) {
     row.forEach((v, k) => {
       const share = v / max;
       ctx.fillStyle = `rgba(47,111,222,${0.06 + 0.94 * share})`;
-      ctx.fillRect(L + k * cw + 1, T + i * ch + 1, cw - 2, ch - 2);
+      const gap = ch >= 6 ? 1 : 0;
+      ctx.fillRect(L + k * cw + 1, T + i * ch + gap, cw - 2, Math.max(ch - 2 * gap, 0.5));
       if (ch >= 24) {
         ctx.fillStyle = share > 0.55 ? '#fff' : '#1d2433'; ctx.textAlign = 'center';
         ctx.fillText(String(v), L + k * cw + cw / 2, T + i * ch + ch / 2 + 6);
@@ -142,14 +150,14 @@ function addRunRow(run, i) {
 }
 
 /** Scatter of client updates in 2D. points: [{x, y, attacker, flagged, id}] */
-function drawMap(points) {
+function drawMap(points, message) {
   const c = $('mapChart'), ctx = c.getContext('2d');
   const W = c.width, H = c.height, pad = 36;
   ctx.clearRect(0, 0, W, H);
   ctx.strokeStyle = '#e3e6ec'; ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
   if (!points || points.length < 2) {
     ctx.fillStyle = '#5b6475'; ctx.font = '17px system-ui, sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText('Run a federated experiment to see the update map', W / 2, H / 2);
+    ctx.fillText(message || 'Run a federated experiment to see the update map', W / 2, H / 2);
     return;
   }
   const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
@@ -186,6 +194,93 @@ function addDefenseRow(r, attackersSel, flaggedIds, stats) {
   $('defenseBody').prepend(tr);
 }
 
+/** Privacy–utility scatter: final accuracy against ε (log scale) for finished DP runs. */
+function drawTradeoff() {
+  const c = $('tradeChart'), ctx = c.getContext('2d');
+  const W = c.width, H = c.height, L = 64, R = 16, T = 14, B = 50;
+  ctx.clearRect(0, 0, W, H);
+  const pts = runs.map((r, i) => ({ r, i })).filter(({ r }) => r.done && r.privacy !== 'none' && r.eps.length && isFinite(r.eps.at(-1).value) && r.points.length - 1 === r.rounds) // full-length runs only, so dots are comparable
+    .map(({ r, i }) => ({ x: Math.max(r.eps.at(-1).value, 0.01), y: r.points.at(-1).accuracy, i, local: r.privacy === 'local' }));
+  const base = runs.filter((r) => r.done && r.privacy === 'none' && r.algorithm !== 'centralized' && r.attack === 'none');
+  const lo = Math.pow(10, Math.floor(Math.log10(Math.min(0.5, ...pts.map((p) => p.x)))));
+  const hi = Math.pow(10, Math.ceil(Math.log10(Math.max(20, ...pts.map((p) => p.x)))));
+  const X = (v) => L + (Math.log10(v) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo)) * (W - L - R);
+  const Y = (v) => T + (1 - v) * (H - T - B);
+  ctx.font = '17px system-ui, sans-serif'; ctx.strokeStyle = '#e3e6ec'; ctx.fillStyle = '#5b6475'; ctx.lineWidth = 1;
+  for (let k = 0; k <= 5; k++) { const v = k / 5; ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(W - R, Y(v)); ctx.stroke(); ctx.textAlign = 'right'; ctx.fillText(Math.round(v * 100) + '%', L - 8, Y(v) + 6); }
+  ctx.textAlign = 'center';
+  for (let e = lo; e <= hi * 1.0001; e *= 10) { ctx.beginPath(); ctx.moveTo(X(e), T); ctx.lineTo(X(e), H - B); ctx.stroke(); ctx.fillText(String(+e.toPrecision(2)), X(e), H - B + 22); }
+  ctx.fillText('ε spent (log scale) — smaller is more private', (L + W - R) / 2, H - 2);
+  if (base.length) {
+    const acc = base.at(-1).points.at(-1).accuracy;
+    ctx.setLineDash([6, 5]); ctx.strokeStyle = '#5b6475'; ctx.beginPath(); ctx.moveTo(L, Y(acc)); ctx.lineTo(W - R, Y(acc)); ctx.stroke(); ctx.setLineDash([]);
+    ctx.textAlign = 'left'; ctx.fillText(`No privacy: ${(acc * 100).toFixed(1)}%`, L + 8, Y(acc) - 8);
+  }
+  pts.sort((p, q) => p.x - q.x).forEach((p) => {
+    ctx.fillStyle = COLORS[p.i % COLORS.length];
+    ctx.beginPath();
+    if (p.local) ctx.rect(X(p.x) - 7, Y(p.y) - 7, 14, 14); else ctx.arc(X(p.x), Y(p.y), 7, 0, 2 * Math.PI);
+    ctx.fill();
+  });
+  if (!pts.length) { ctx.fillStyle = '#5b6475'; ctx.textAlign = 'center'; ctx.fillText('No finished DP runs yet', (L + W) / 2, H / 2); }
+  else { ctx.fillStyle = '#5b6475'; ctx.textAlign = 'right'; ctx.font = '14px system-ui, sans-serif'; ctx.fillText('● central DP   ■ local DP', W - R - 4, T + 16); }
+}
+
+function updateMeter(eps, target) {
+  const bar = $('meterBar');
+  if (eps == null) { bar.style.width = '0'; $('meterText').textContent = 'No differential privacy in the current run.'; return; }
+  const share = target > 0 ? Math.min(1, eps / target) : 0;
+  bar.style.width = (target > 0 ? share * 100 : 0) + '%';
+  bar.style.background = share < 0.7 ? '#19a979' : share < 1 ? '#e8a33b' : '#d23b3b';
+  $('meterWrap').setAttribute('aria-valuenow', Math.round(share * 100));
+  $('meterText').textContent = target > 0
+    ? `ε spent: ${isFinite(eps) ? eps.toFixed(2) : '∞'} of a budget of ${target} (${Math.round(share * 100)}%).`
+    : `ε spent: ${isFinite(eps) ? eps.toFixed(2) : '∞'} (no budget set).`;
+}
+
+/** Pick a 784-number slice of an update that can be shown as a 28 x 28 image. */
+function imageSlice(flat, modelKind, pickFrom) {
+  if (modelKind === 'cnn') return null;
+  const width = modelKind === 'logreg' ? 10 : 128; // first-layer kernel is [784, width], row-major
+  let best = 0, bestNorm = -1;
+  if (pickFrom == null) {
+    for (let k = 0; k < width; k++) { let s = 0; for (let j = 0; j < 784; j++) s += flat[j * width + k] ** 2; if (s > bestNorm) { bestNorm = s; best = k; } }
+  } else best = pickFrom;
+  return { img: Float32Array.from({ length: 784 }, (_, j) => flat[j * width + best]), unit: best };
+}
+function drawUpdateImage(id, img, scale) {
+  const c = $(id), ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!img) return;
+  const s = scale || Math.max(1e-12, ...img.map(Math.abs)), px = c.width / 28;
+  for (let j = 0; j < 784; j++) {
+    const v = Math.max(-1, Math.min(1, img[j] / s));
+    // diverging colours: white = 0, red = positive, blue = negative
+    ctx.fillStyle = v >= 0
+      ? `rgb(${Math.round(255 - 63 * v)},${Math.round(255 - 198 * v)},${Math.round(255 - 212 * v)})`
+      : `rgb(${Math.round(255 + 208 * v)},${Math.round(255 + 144 * v)},${Math.round(255 + 33 * v)})`;
+    ctx.fillRect((j % 28) * px, Math.floor(j / 28) * px, Math.ceil(px), Math.ceil(px));
+  }
+}
+function showServerView(modelKind, client, raw, received, released, privacy, sigma) {
+  const a = imageSlice(raw, modelKind);
+  if (!a) { ['seeRaw', 'seeRecv', 'seeRel'].forEach((id) => drawUpdateImage(id, null)); $('seesNote').textContent = 'This view needs the logistic regression or MLP model.'; return; }
+  const b = imageSlice(received, modelKind, a.unit), c = imageSlice(released, modelKind, a.unit);
+  const scale = Math.max(1e-12, ...a.img.map(Math.abs));
+  drawUpdateImage('seeRaw', a.img, scale);
+  drawUpdateImage('seeRecv', b.img, scale);
+  drawUpdateImage('seeRel', c.img);
+  const what = modelKind === 'logreg' ? `weights for digit ${a.unit}` : `incoming weights of hidden unit ${a.unit + 1}`;
+  $('capRaw').textContent = `Client ${client + 1} computed (${what})`;
+  $('capRecv').textContent = privacy === 'local' ? `Server receives: clipped + noise (σ = ${sigma})` : 'Server receives: exactly the same';
+  $('capRel').textContent = privacy === 'central' ? `Released: average + noise (σ = ${sigma})` : 'Released: the average of all clients';
+  $('seesNote').innerHTML = privacy === 'local'
+    ? 'With <b>local DP</b> the server only ever gets the noisy version: it no longer has to be trusted.'
+    : privacy === 'central'
+      ? 'With <b>central DP</b> the server still sees the raw update (middle). Noise is added only to what is released, so the server must be trusted.'
+      : 'With <b>no privacy</b> the server sees each client\u2019s raw update. On MNIST these often look like pieces of digits: updates can leak what the client\u2019s data looks like.';
+}
+
 // ---------- client inspector ----------
 function fillInspectorChoices(numClients) {
   $('inspectSel').innerHTML = Array.from({ length: numClients }, (_, i) => `<option value="${i}">${numClients === 1 ? 'All data (centralized)' : 'Client ' + (i + 1)}</option>`).join('');
@@ -211,9 +306,10 @@ function renderInspector() {
 $('inspectSel').addEventListener('change', renderInspector);
 
 // ---------- the federated training loop ----------
-async function run() {
-  const cfg = readConfig();
-  if (cfg.numClients < 2 || cfg.numClients > 50) return setStatus('Clients must be between 2 and 50.');
+async function run(overrides = {}) {
+  const cfg = { ...readConfig(), ...overrides };
+  if (cfg.numClients < 2 || cfg.numClients > 1000) return setStatus('Clients must be between 2 and 1000.');
+  if (cfg.numClients > cfg.trainSize / 5) return setStatus(`With ${cfg.trainSize} training samples, use at most ${Math.floor(cfg.trainSize / 5)} clients (5 samples each).`);
   stopRequested = false;
   $('runBtn').disabled = true; $('stopBtn').disabled = false; $('clearBtn').disabled = true;
   let model = null, test = null, optimizer = null, attackTest = null;
@@ -226,7 +322,10 @@ async function run() {
     const centralized = cfg.algorithm === 'centralized';
     const mu = cfg.algorithm === 'fedprox' ? cfg.mu : 0;
     const attack = centralized ? 'none' : cfg.attack;
-    const defense = centralized ? 'none' : cfg.defense;
+    const privacy = centralized ? 'none' : cfg.privacy;
+    const defense = centralized || privacy === 'central' ? 'none' : cfg.defense;
+    const noiseRng = makeRng(cfg.seed + 31);
+    if (privacy === 'central' && cfg.defense !== 'none') log('Note: Central DP replaces the defense setting (DP-FedAvg clips and adds noise itself).');
 
     // 1. Split the training data across clients (IID or non-IID). Centralized = one "client" holding everything.
     const parts = centralized
@@ -264,11 +363,12 @@ async function run() {
     const algLabel = centralized ? 'Centralized' : cfg.algorithm === 'fedprox' ? `FedProx μ=${mu}` : 'FedAvg';
     const attackLabel = attack === 'none' ? '' : `, ${ATTACKS[attack].name} (${attackers.size} attacker${attackers.size === 1 ? '' : 's'}, strength ${cfg.attackScale})`;
     const defenseLabel = defense === 'none' ? '' : `, defense: ${DEFENSES[defense].name}`;
+    const privacyLabel = privacy === 'none' ? '' : `, ${privacy === 'central' ? 'Central' : 'Local'} DP σ=${cfg.sigma} S=${cfg.clipS}`;
     const runInfo = {
       label: centralized
         ? `${data.name}, Centralized baseline, ${cfg.model.toUpperCase()}, E=${cfg.epochs}, seed ${cfg.seed}`
-        : `${data.name}, ${algLabel}, ${splitLabel}, ${cfg.numClients} clients${attackLabel}${defenseLabel}, seed ${cfg.seed}`,
-      algorithm: cfg.algorithm, mu, attack, defense, attackers, rounds: cfg.rounds, backend, heterogeneity: h, counts,
+        : `${data.name}, ${cfg.model.toUpperCase()}, ${algLabel}, ${splitLabel}, ${cfg.numClients} clients × ${cfg.fraction}${privacyLabel}${attackLabel}${defenseLabel}, seed ${cfg.seed}`,
+      algorithm: cfg.algorithm, mu, attack, defense, attackers, privacy, sigma: cfg.sigma, eps: [], rounds: cfg.rounds, backend, heterogeneity: h, counts,
       points: [], drift: [], asr: [], detections: [], secondsPerRound: [],
       clientHistory: Array.from({ length: numClients }, () => []),
     };
@@ -289,8 +389,15 @@ async function run() {
     log(`Round 0 (untrained): accuracy ${(first.accuracy * 100).toFixed(1)}%`);
 
     flow.setup(numClients);
-    flow.setSpeed($('speed').value);
-    flow.setStepMode($('stepMode').checked);
+    flow.setSpeed(cfg.speed);
+    flow.setStepMode(cfg.stepMode);
+    updateMeter(privacy === 'none' ? null : 0, cfg.epsTarget);
+    const participation = new Array(numClients).fill(0);
+    const q = Math.max(1, Math.round(cfg.fraction * numClients)) / numClients;
+    const epsAfter = (round, counts) => privacy === 'central'
+      ? computeEpsilon(q, cfg.sigma, round, cfg.delta)          // amplified by client sampling
+      : computeEpsilon(1, cfg.sigma, Math.max(...counts), cfg.delta); // local: worst-case client, no amplification
+    if (privacy !== 'none') log(`Privacy: ${PRIVACY[privacy].name}, σ = ${cfg.sigma}, S = ${cfg.clipS}, δ = ${cfg.delta}${cfg.epsTarget > 0 ? `, budget ε = ${cfg.epsTarget}` : ''}`);
     flow.markAttackers(attackers);
 
     const attackText = attack === 'none' ? '' : {
@@ -300,18 +407,29 @@ async function run() {
       gaussian: `Red ▲ clients are attackers: instead of training, they send random noise (standard deviation ${cfg.attackScale}).`,
     }[attack];
     let totalTp = 0, totalFp = 0, totalAttackerUpdates = 0;
+    const localDpText = privacy === 'local' ? `Honest clients then clip their update to length ${cfg.clipS} and add Gaussian noise (σ = ${cfg.sigma}) before uploading.` : '';
 
     // 3. Federated rounds.
     for (let r = 1; r <= cfg.rounds; r++) {
       if (stopRequested) { log('Stopped by user.'); break; }
       const t0 = performance.now();
-      const ctx = { selected: 0, total: numClients, epochs: cfg.epochs, mu, accuracy: null, attackText,
-        defenseName: DEFENSES[defense].name, defenseText: DEFENSES[defense].explain };
+      const ctx = { selected: 0, total: numClients, epochs: cfg.epochs, mu, accuracy: null, attackText, localDpText,
+        defenseName: privacy === 'central' ? 'DP-FedAvg' : DEFENSES[defense].name,
+        defenseText: privacy === 'central' ? PRIVACY.central.explain : DEFENSES[defense].explain };
       flow.setServerText(`Round ${r}`);
       flow.clearFlags();
 
       // Step 1: select clients
       const selected = centralized ? [0] : sampleClients(numClients, cfg.fraction, rng);
+      if (privacy !== 'none' && cfg.stopAtBudget && cfg.epsTarget > 0) {
+        const nextCounts = participation.slice(); selected.forEach((c) => nextCounts[c]++);
+        if (epsAfter(r, nextCounts) > cfg.epsTarget) {
+          log(`Privacy budget reached: round ${r} would take ε above ${cfg.epsTarget}. Training stops here.`);
+          setStatus(`Stopped at the privacy budget (ε = ${cfg.epsTarget}).`);
+          break;
+        }
+      }
+      selected.forEach((c) => participation[c]++);
       ctx.selected = selected.length;
       await flow.phase('select', ctx, async () => { flow.select(selected); await flow.pause(); });
       // Step 2: broadcast global weights
@@ -319,6 +437,7 @@ async function run() {
       // Step 3: local training on each selected client (attackers misbehave here)
       const gFlat = flatten(globalWeights);
       const updates = [], sizes = [], honestNorms = [];
+      const view = { client: null, raw: null, received: null }; let viewSet = false;
       await flow.phase('train', ctx, async () => {
         for (const c of selected) {
           if (stopRequested) break;
@@ -341,8 +460,11 @@ async function run() {
             if (bad && attack === 'signflip') update = craftUpdate('signflip', update, cfg.attackScale, attackRng);
             if (bad && attack === 'backdoor' && cfg.attackScale !== 1) update = craftUpdate('boost', update, cfg.attackScale, attackRng);
           }
+          if (!bad) honestNorms.push(norm(update));
+          if (!bad && !viewSet && !centralized) { view.client = c; view.raw = update; viewSet = true; }
+          if (!bad && privacy === 'local') update = localDp(update, cfg.clipS, cfg.sigma, noiseRng).v; // noise added on the device
+          if (view.client === c && viewSet && !view.received) view.received = update;
           const size = norm(update);
-          if (!bad) honestNorms.push(size);
           updates.push(update); sizes.push(y.length);
           runInfo.clientHistory[c].push({ round: r, loss, updateNorm: size });
           flow.clientState(c, 'done');
@@ -357,10 +479,14 @@ async function run() {
       await flow.phase('aggregate', ctx, async () => {
         const norms = updates.map(norm).sort((p, q) => p - q);
         const autoTau = 2 * norms[Math.floor(norms.length / 2)]; // auto: twice the median update size
-        const res = aggregate(defense, updates, sizes, { trim: cfg.trim, f: cfg.krumF, clip: cfg.clipTau > 0 ? cfg.clipTau : autoTau });
+        const res = privacy === 'central'
+          ? dpFedAvg(updates, cfg.clipS, cfg.sigma, noiseRng)
+          : aggregate(defense, updates, sizes, { trim: cfg.trim, f: cfg.krumF, clip: cfg.clipTau > 0 ? cfg.clipTau : autoTau });
+        view.released = res.delta;
         flagged = res.flagged;
         globalWeights = unflatten(gFlat.map((v, j) => v + res.delta[j]), globalWeights);
-        flow.markFlagged(selected.filter((_, k) => flagged[k]));
+        // DP clipping is routine, not a rejection, so only defenses get crosses in the round view.
+        flow.markFlagged(privacy === 'central' ? [] : selected.filter((_, k) => flagged[k]));
         await flow.pulseServer();
       });
       // Step 6: evaluate the new global model
@@ -374,9 +500,16 @@ async function run() {
       if (!centralized) runInfo.drift.push({ round: r, value: drift });
       if (asr != null) runInfo.asr.push({ round: r, value: asr });
       runInfo.secondsPerRound.push(seconds);
+      if (privacy !== 'none') {
+        const e = epsAfter(r, participation);
+        runInfo.eps.push({ round: r, value: e });
+        updateMeter(e, cfg.epsTarget);
+      }
+      if (view.raw) showServerView(cfg.model, view.client, view.raw, view.received || view.raw, view.released, privacy, cfg.sigma);
 
       // Update map + defense decisions
-      if (!centralized) {
+      if (!centralized && updates.length > 60) drawMap(null, `Map skipped: ${updates.length} clients per round (limit 60, to keep rounds fast)`);
+      else if (!centralized) {
         const proj = pca2(updates);
         drawMap(selected.map((c, k) => ({ id: c, x: proj[k][0], y: proj[k][1], attacker: attackers.has(c), flagged: flagged[k] })));
       }
@@ -391,7 +524,8 @@ async function run() {
         row.querySelector('.caught').textContent = totalAttackerUpdates ? `${totalTp} / ${totalAttackerUpdates}` : '—';
       }
 
-      log(`Round ${r}: clients [${selected.map((c) => c + 1).join(', ')}] → accuracy ${(accuracy * 100).toFixed(1)}%${asr != null ? `, attack success ${(asr * 100).toFixed(1)}%` : ''}, loss ${loss.toFixed(3)}, ${seconds.toFixed(2)} s`);
+      const clientList = selected.length > 12 ? `${selected.length} clients` : `clients [${selected.map((c) => c + 1).join(', ')}]`;
+      log(`Round ${r}: ${clientList}${runInfo.eps.length ? `, ε = ${runInfo.eps.at(-1).value.toFixed(2)}` : ''} → accuracy ${(accuracy * 100).toFixed(1)}%${asr != null ? `, attack success ${(asr * 100).toFixed(1)}%` : ''}, loss ${loss.toFixed(3)}, ${seconds.toFixed(2)} s`);
       row.querySelector('.acc').textContent = (accuracy * 100).toFixed(1) + '%';
       if (asr != null) row.querySelector('.asr').textContent = (asr * 100).toFixed(1) + '%';
       const avg = runInfo.secondsPerRound.reduce((p, q) => p + q, 0) / runInfo.secondsPerRound.length;
@@ -401,7 +535,9 @@ async function run() {
     }
     runInfo.done = true;
     const last = runInfo.points.at(-1);
-    setStatus(`Finished. Final accuracy ${(last.accuracy * 100).toFixed(1)}%${runInfo.asr.length ? `, attack success ${(runInfo.asr.at(-1).value * 100).toFixed(1)}%` : ''}.`);
+    if (!/budget/.test($('status').textContent)) setStatus(`Finished. Final accuracy ${(last.accuracy * 100).toFixed(1)}%${runInfo.asr.length ? `, attack success ${(runInfo.asr.at(-1).value * 100).toFixed(1)}%` : ''}${runInfo.eps.length ? `, ε = ${runInfo.eps.at(-1).value.toFixed(2)}` : ''}.`);
+    drawCharts();
+    return runInfo;
   } catch (err) {
     console.error(err);
     setStatus('Error: ' + err.message);
@@ -417,11 +553,12 @@ async function run() {
 }
 
 $('runBtn').addEventListener('click', run);
-$('stopBtn').addEventListener('click', () => { stopRequested = true; flow.cancel(); });
+$('stopBtn').addEventListener('click', () => { stopRequested = true; sweepStop = true; flow.cancel(); });
 $('clearBtn').addEventListener('click', () => {
   runs.length = 0; inspectRun = null; $('runsBody').innerHTML = ''; $('log').textContent = '';
   $('inspector').textContent = 'Run an experiment, then click a client in the round view.';
-  $('defenseBody').innerHTML = ''; drawMap(null);
+  $('defenseBody').innerHTML = ''; drawMap(null); updateMeter(null);
+  ['seeRaw', 'seeRecv', 'seeRel'].forEach((id) => drawUpdateImage(id, null));
   drawCharts(); setStatus('Results cleared.');
 });
 $('speed').addEventListener('change', () => flow.setSpeed($('speed').value));
@@ -459,5 +596,45 @@ $('attack').addEventListener('change', () => syncAttackUI(true));
 $('defense').addEventListener('change', () => syncAttackUI(false));
 syncAttackUI(true);
 drawMap(null);
+
+// One-click starting settings for each lab (the dataset choice is left alone).
+const PRESETS = {
+  lab1: { model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'iid', fraction: 1, rounds: 10, epochs: 1, batch: 32, lr: 0.1, attack: 'none', defense: 'none', privacy: 'none', speed: 'normal' },
+  lab2: { model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'dirichlet', alpha: 0.1, fraction: 1, rounds: 8, epochs: 5, batch: 32, lr: 0.1, mu: 0.1, attack: 'none', defense: 'none', privacy: 'none', speed: 'off' },
+  lab3: { model: 'mlp', algorithm: 'fedavg', numClients: 10, partition: 'iid', fraction: 1, rounds: 10, epochs: 1, batch: 32, lr: 0.1, attack: 'backdoor', defense: 'none', privacy: 'none', speed: 'off' },
+  lab4: { model: 'logreg', algorithm: 'fedavg', numClients: 1000, partition: 'iid', fraction: 0.1, rounds: 30, epochs: 1, batch: 32, lr: 0.1, attack: 'none', defense: 'none', privacy: 'central', clipS: 0.5, sigma: 1, delta: 0.00001, epsTarget: 8, speed: 'off' },
+};
+$('preset').addEventListener('change', () => {
+  const p = PRESETS[$('preset').value];
+  if (!p) return;
+  Object.entries(p).forEach(([k, v]) => { $(k).value = String(v); });
+  $('stepMode').checked = false;
+  ['algorithm', 'partition', 'attack', 'defense', 'privacy', 'speed'].forEach((id) => $(id).dispatchEvent(new Event('change')));
+  setStatus(`Loaded ${$('preset').selectedOptions[0].textContent}. Press Run.`);
+});
+
+function syncPrivacyUI() {
+  const p = $('privacy').value;
+  document.querySelectorAll('.dp-only').forEach((el) => { el.style.display = p === 'none' ? 'none' : ''; });
+  $('defense').disabled = p === 'central';
+  $('defense').title = p === 'central' ? 'Central DP uses DP-FedAvg (clip + noise) as its aggregation rule' : '';
+}
+$('privacy').addEventListener('change', syncPrivacyUI);
+syncPrivacyUI();
+
+// Privacy–utility sweep: same settings, several noise levels, animation off.
+$('sweepBtn').addEventListener('click', async () => {
+  const sigmas = [0.3, 0.5, 0.8, 1.2, 2, 4];
+  const privacy = $('privacy').value === 'none' ? 'central' : $('privacy').value;
+  $('sweepBtn').disabled = true;
+  sweepStop = false;
+  for (const sigma of sigmas) {
+    if (sweepStop) { log('Sweep stopped.'); break; }
+    log(`--- Sweep: σ = ${sigma} ---`);
+    await run({ sigma, privacy, speed: 'off', stepMode: false, stopAtBudget: false });
+  }
+  $('sweepBtn').disabled = false;
+  setStatus('Sweep finished. See the privacy–utility chart.');
+});
 if (!tf) setStatus('Error: TensorFlow.js did not load. Check your internet connection and reload.');
 drawCharts();

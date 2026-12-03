@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FedSim Studio v0.3 – Attack Lab</title>
+  <title>FedSim Studio v0.4 – Privacy Lab</title>
   <link rel="icon" href="data:,">
   <!-- TensorFlow.js and its WebGPU backend, loaded from a public CDN (no install needed) -->
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
@@ -44,20 +44,37 @@
     .bars { display:grid; grid-template-columns: 18px 1fr 44px; gap:3px 8px; align-items:center; font-size:13px; margin:8px 0 12px; }
     .bar { height:12px; background:#2f6fde; border-radius:3px; }
     #flow g[role=button]:focus:not(:focus-visible) { outline: none; }
+    .sees { display:grid; grid-template-columns: repeat(3, auto) 1fr; gap:16px; align-items:start; }
+    @media (max-width: 1100px) { .sees { grid-template-columns: repeat(3, auto); } }
+    .sees figure { margin:0; width:168px; }
+    .sees canvas { width:168px; height:168px; image-rendering: pixelated; border:1px solid var(--line); border-radius:6px; }
+    .sees figcaption { font-size:13px; color:var(--muted); margin-top:4px; }
+    .meter { height:14px; background:#eef0f4; border-radius:7px; overflow:hidden; margin:4px 0 6px; }
+    #meterBar { height:100%; width:0; background:#19a979; transition: width .3s; }
     .badge { display:inline-block; background:#fbe9e9; color:#a32424; border:1px solid #f0b8b8; border-radius:10px; padding:1px 8px; font-size:12.5px; font-weight:600; margin-left:6px; }
     .inspect-num { color:var(--ink); font-weight:600; }
   </style>
 </head>
 <body>
 <header>
-  <h1>FedSim Studio v0.3 — Attack Lab</h1>
-  <p>Poison a federation, watch the global model break, then switch on a defense and see which attackers it catches. All attacks are simulated on this computer, against simulated clients only. <a href="tests.html">Run the self-tests</a></p>
+  <h1>FedSim Studio v0.4 — Privacy Lab</h1>
+  <p>Add differential privacy, watch the privacy budget fill up, and see exactly what the server can see. The Attack Lab from v0.3 is still here. Everything runs on this computer, with simulated clients only. <a href="tests.html">Run the self-tests</a></p>
 </header>
 
 <main>
   <div>
     <section aria-labelledby="setup-h">
       <h2 id="setup-h">Experiment setup</h2>
+      <label>Lab preset
+        <select id="preset">
+          <option value="">Choose…</option>
+          <option value="lab1">Lab 1: IID vs non-IID</option>
+          <option value="lab2">Lab 2: Drift and FedProx</option>
+          <option value="lab3">Lab 3: Attacks (backdoor)</option>
+          <option value="lab4">Lab 4: Privacy (central DP)</option>
+        </select>
+      </label>
+      <p class="hint">A preset fills in the starting settings for a lab. The dataset choice is kept.</p>
       <label>Dataset
         <select id="dataset">
           <option value="mnist">MNIST (download)</option>
@@ -67,6 +84,7 @@
       <label>Training samples <input id="trainSize" type="number" min="1000" max="55000" step="1000" value="10000"></label>
       <label>Model
         <select id="model">
+          <option value="logreg">Logistic regression (tiny)</option>
           <option value="mlp">MLP (fast)</option>
           <option value="cnn">Small CNN</option>
         </select>
@@ -80,7 +98,7 @@
       </label>
       <label>FedProx μ <input id="mu" type="number" min="0" max="10" step="0.05" value="0.1"></label>
       <p class="hint">Centralized = all data pooled on one machine: the accuracy FL is trying to reach, with no privacy.</p>
-      <label>Clients <input id="numClients" type="number" min="2" max="50" value="10"></label>
+      <label>Clients <input id="numClients" type="number" min="2" max="1000" value="10"></label>
       <label>Data split
         <select id="partition">
           <option value="iid">IID</option>
@@ -117,6 +135,27 @@
         <button id="clearBtn">Clear results</button>
       </div>
       <p class="hint">Lab 2: set Non-IID α = 0.1 and Local epochs = 5. Run FedAvg, then FedProx μ = 0.1, then FedProx μ = 1, then Centralized. Compare accuracy and client drift.</p>
+    </section>
+
+    <section aria-labelledby="privacy-h" style="margin-top:16px">
+      <h2 id="privacy-h">Privacy</h2>
+      <label>Differential privacy
+        <select id="privacy">
+          <option value="none">None</option>
+          <option value="central">Central DP (server adds noise)</option>
+          <option value="local">Local DP (clients add noise)</option>
+        </select>
+      </label>
+      <div class="dp-only">
+        <label>Clip norm S <input id="clipS" type="number" min="0.01" max="100" step="0.05" value="0.5"></label>
+        <label>Noise multiplier σ <input id="sigma" type="number" min="0" max="50" step="0.1" value="1"></label>
+        <label>δ (delta) <input id="delta" type="number" min="1e-10" max="0.1" step="1e-5" value="0.00001"></label>
+        <label>Privacy budget ε (0 = none) <input id="epsTarget" type="number" min="0" max="1000" step="0.5" value="8"></label>
+        <label>Stop when budget is used up <input id="stopAtBudget" type="checkbox" style="width:auto" checked></label>
+        <div class="buttons"><button id="sweepBtn">Sweep noise levels</button></div>
+        <p class="hint">The sweep runs the current settings at σ = 0.3, 0.5, 0.8, 1.2, 2 and 4, then plots accuracy against ε.</p>
+      </div>
+      <p class="hint">Lab 4: Logistic regression, 1000 clients, clients per round 0.1, 30 rounds, animation Off. DP needs many clients: the noise is shared out across everyone in a round.</p>
     </section>
 
     <section aria-labelledby="attack-h" style="margin-top:16px">
@@ -173,6 +212,31 @@
         </div>
       </div>
     </section>
+
+    <section aria-labelledby="sees-h">
+      <h2 id="sees-h">What the server sees</h2>
+      <div class="sees">
+        <figure><canvas id="seeRaw" width="168" height="168"></canvas><figcaption id="capRaw">What one client computed</figcaption></figure>
+        <figure><canvas id="seeRecv" width="168" height="168"></canvas><figcaption id="capRecv">What the server receives</figcaption></figure>
+        <figure><canvas id="seeRel" width="168" height="168"></canvas><figcaption id="capRel">What everyone sees: the released model change</figcaption></figure>
+        <div class="hint" id="seesNote">Run an experiment with the logistic regression or MLP model. Each picture shows one slice of an update as a 28 × 28 image: <span style="color:#c0392b">red</span> = weights pushed up, <span style="color:#2f6fde">blue</span> = pushed down. The first two use the same colour scale, so you can compare how much noise was added.</div>
+      </div>
+    </section>
+
+    <div class="grid2">
+      <section>
+        <h2>Privacy budget spent (ε)</h2>
+        <div class="meter" role="meter" aria-label="Privacy budget used" aria-valuemin="0" aria-valuemax="100" id="meterWrap"><div id="meterBar"></div></div>
+        <p id="meterText" class="hint">No differential privacy in the current run.</p>
+        <canvas id="epsChart" width="640" height="300" role="img" aria-label="Line chart of privacy budget epsilon spent per round"></canvas>
+        <p class="hint">Lower ε = stronger privacy. ε grows every round, because every release of the model leaks a little.</p>
+      </section>
+      <section>
+        <h2>Privacy–utility trade-off</h2>
+        <canvas id="tradeChart" width="640" height="360" role="img" aria-label="Scatter plot of final accuracy against privacy budget epsilon"></canvas>
+        <p class="hint">Each dot is one DP run that finished all its rounds: final accuracy against ε spent (log scale). The dashed line is the same setup with no privacy. Use “Sweep noise levels” to fill it in.</p>
+      </section>
+    </div>
 
     <div class="grid2">
       <section>

@@ -3,6 +3,7 @@
 import { makeRng, shuffle, sampleDirichlet, partitionIID, partitionDirichlet, classCounts, heterogeneityScore, sampleClients, fedAvg, l2Distance, clientDrift, flatten, unflatten, pca2 } from './fl-core.js';
 import { chooseAttackers, flipLabels, stampTrigger, poisonBackdoor, craftUpdate, TRIGGER_PIXELS } from './attacks.js';
 import { aggregate, detectionStats, norm } from './defenses.js';
+import { computeEpsilon, rdpSampledGaussian, clipToNorm, addGaussianNoise, localDp, dpFedAvg } from './privacy.js';
 
 const near = (a, b, tol = 1e-6) => Math.abs(a - b) <= tol;
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
@@ -161,6 +162,46 @@ export const tests = [
     const p = pca2(pts);
     const dist = (u, v) => Math.hypot(u[0] - v[0], u[1] - v[1]);
     assert(near(dist(p[0], p[1]), 3, 1e-3) && near(dist(p[1], p[2]), 5, 1e-3), 'distances changed');
+  }],
+  // ----- v0.4: privacy -----
+  ['Privacy accountant matches Google dp-accounting (6 reference cases)', () => {
+    // [sampling rate q, noise multiplier σ, rounds, δ] -> ε from dp_accounting.rdp.RdpAccountant, same orders
+    const ref = [[[1, 1.0, 10, 1e-5], 19.8017], [[0.1, 1.0, 20, 1e-5], 4.2613], [[0.1, 0.5, 50, 1e-5], 31.5851],
+      [[0.05, 2.0, 100, 1e-5], 1.2222], [[1, 4.0, 1, 1e-5], 1.0126], [[0.1, 1.2, 30, 1e-5], 3.4237]];
+    ref.forEach(([args, eps]) => { const got = computeEpsilon(...args); assert(near(got, eps, 1e-3), `${args}: got ${got.toFixed(4)}, expected ${eps}`); });
+  }],
+  ['Without client sampling, RDP of the Gaussian mechanism is α / (2σ²)', () => {
+    assert(near(rdpSampledGaussian(1, 2, 8), 8 / 8) && near(rdpSampledGaussian(1, 0.5, 3), 6), 'closed form mismatch');
+  }],
+  ['ε grows with more rounds and shrinks with more noise or smaller samples', () => {
+    const e = (q, s, t) => computeEpsilon(q, s, t, 1e-5);
+    assert(e(0.1, 1, 40) > e(0.1, 1, 20), 'more rounds should cost more ε');
+    assert(e(0.1, 2, 20) < e(0.1, 1, 20), 'more noise should cost less ε');
+    assert(e(0.05, 1, 20) < e(0.1, 1, 20), 'sampling fewer clients should cost less ε');
+    assert(computeEpsilon(0.1, 0, 5, 1e-5) === Infinity, 'no noise = no privacy');
+  }],
+  ['Clipping caps the length and leaves short updates alone', () => {
+    const a = clipToNorm(Float32Array.of(3, 4), 1), b = clipToNorm(Float32Array.of(0.3, 0.4), 1);
+    assert(a.clipped && near(norm(a.v), 1, 1e-6) && !b.clipped && b.v[0] === Float32Array.of(0.3)[0], 'clip wrong');
+  }],
+  ['Gaussian noise has the requested standard deviation', () => {
+    const v = addGaussianNoise(new Float32Array(40000), 0.7, makeRng(8));
+    const sd = Math.sqrt(v.reduce((s2, x) => s2 + x * x, 0) / v.length);
+    assert(Math.abs(sd - 0.7) < 0.02, 'sd ' + sd.toFixed(3));
+  }],
+  ['DP-FedAvg with zero noise = equal-weight average of clipped updates', () => {
+    // updates (3,4) -> clipped to (0.6, 0.8); (0.2, 0) unchanged; mean = (0.4, 0.4)
+    const { delta, flagged } = dpFedAvg([Float32Array.of(3, 4), Float32Array.of(0.2, 0)], 1, 0, makeRng(1));
+    assert(near(delta[0], 0.4, 1e-6) && near(delta[1], 0.4, 1e-6) && flagged.join() === 'true,false', 'got ' + Array.from(delta));
+  }],
+  ['Central DP adds far less noise to the average than local DP (same σ, 100 clients)', () => {
+    const rng = makeRng(4), m = 100, d = 2000, zero = () => new Float32Array(d);
+    const central = dpFedAvg(Array.from({ length: m }, zero), 1, 1, rng).delta;
+    const locals = Array.from({ length: m }, () => localDp(zero(), 1, 1, rng).v);
+    const localAvg = new Float32Array(d);
+    locals.forEach((v) => { for (let j = 0; j < d; j++) localAvg[j] += v[j] / m; });
+    const ratio = norm(localAvg) / norm(central); // theory: sqrt(m) = 10
+    assert(ratio > 8 && ratio < 12, 'ratio ' + ratio.toFixed(2));
   }],
 ];
 

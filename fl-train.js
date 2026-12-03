@@ -2,7 +2,7 @@
 // `tf` is the global TensorFlow.js object loaded by the page's <script> tag.
 import { IMAGE_SIZE } from './data.js';
 
-/** Create a small model. kind: 'mlp' (fast) or 'cnn' (more accurate, slower). */
+/** Create a small model. kind: 'logreg' (tiny), 'mlp' (fast) or 'cnn' (more accurate, slower). */
 export function createModel(tf, kind, seed) {
   const init = () => tf.initializers.glorotUniform({ seed });
   const model = tf.sequential();
@@ -14,6 +14,10 @@ export function createModel(tf, kind, seed) {
     model.add(tf.layers.maxPooling2d({ poolSize: 2 }));
     model.add(tf.layers.flatten());
     model.add(tf.layers.dense({ units: 10, activation: 'softmax', kernelInitializer: init() }));
+  } else if (kind === 'logreg') {
+    // Logistic regression: one weight per pixel per digit (7,850 numbers). Small models need
+    // much less noise for the same privacy, which is why DP experiments often start here.
+    model.add(tf.layers.dense({ units: 10, activation: 'softmax', inputShape: [IMAGE_SIZE], kernelInitializer: init() }));
   } else {
     model.add(tf.layers.dense({ units: 128, activation: 'relu', inputShape: [IMAGE_SIZE], kernelInitializer: init() }));
     model.add(tf.layers.dense({ units: 10, activation: 'softmax', kernelInitializer: init() }));
