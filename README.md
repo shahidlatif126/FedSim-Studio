@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>Launch the simulator:</b> <a href="[https://shahidlatif126.github.io/FedSim-Studio/](https://shahidlatif126.github.io/FedSim-Studio/)">https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/</a>
+  <b>Launch the simulator:</b> <a href="https://shahidlatif126.github.io/FedSim-Studio/">https://shahidlatif126.github.io/FedSim-Studio/</a>
 </p>
 
 <p align="center">Developed by: <b>Shahid Latif</b></p>
