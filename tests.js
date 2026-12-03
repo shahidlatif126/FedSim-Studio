@@ -90,7 +90,7 @@ export const tests = [
     const drift = clientDrift([[Float32Array.of(1, 0)], [Float32Array.of(0, 3)]], g);
     assert(near(drift, 2), 'got ' + drift);
   }],
-  // ----- v0.3: attacks -----
+  // ----- attacks -----
   ['Flatten then unflatten gives back the same layers', () => {
     const layers = [Float32Array.of(1, 2), Float32Array.of(3), Float32Array.of(4, 5, 6)];
     const back = unflatten(flatten(layers), layers);
@@ -125,7 +125,7 @@ export const tests = [
     const sd = Math.sqrt(u.reduce((s, v) => s + v * v, 0) / u.length);
     assert(Math.abs(sd - 2) < 0.1, 'sd ' + sd.toFixed(3));
   }],
-  // ----- v0.3: defenses -----
+  // ----- defenses -----
   ['No defense = weighted average, same as FedAvg', () => {
     const { delta } = aggregate('none', [Float32Array.of(0, 10), Float32Array.of(4, 2)], [1, 3]);
     assert(near(delta[0], 3) && near(delta[1], 4), 'got ' + Array.from(delta));
@@ -165,7 +165,7 @@ export const tests = [
     const dist = (u, v) => Math.hypot(u[0] - v[0], u[1] - v[1]);
     assert(near(dist(p[0], p[1]), 3, 1e-3) && near(dist(p[1], p[2]), 5, 1e-3), 'distances changed');
   }],
-  // ----- v0.4: privacy -----
+  // ----- privacy -----
   ['Privacy accountant matches Google dp-accounting (6 reference cases)', () => {
     // [sampling rate q, noise multiplier σ, rounds, δ] -> ε from dp_accounting.rdp.RdpAccountant, same orders
     const ref = [[[1, 1.0, 10, 1e-5], 19.8017], [[0.1, 1.0, 20, 1e-5], 4.2613], [[0.1, 0.5, 50, 1e-5], 31.5851],
@@ -205,7 +205,7 @@ export const tests = [
     const ratio = norm(localAvg) / norm(central); // theory: sqrt(m) = 10
     assert(ratio > 8 && ratio < 12, 'ratio ' + ratio.toFixed(2));
   }],
-  // ----- v0.5: gradient inversion, secure aggregation, share links -----
+  // ----- gradient inversion, secure aggregation, share links -----
   ['Inversion recovers an image exactly from a hand-built update (W[:,k] = c·x, b = c)', () => {
     const x = Float32Array.from({ length: 784 }, (_, j) => (j % 29) / 29);
     const u = new Float32Array(784 * 10 + 10);

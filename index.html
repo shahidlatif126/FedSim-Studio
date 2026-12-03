@@ -3,8 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FedSim Studio v0.5 – Can the server see your data?</title>
-  <link rel="icon" href="data:,">
+  <title>FedSim Studio – Federated Learning Simulator</title>
+  <meta name="description" content="FedSim Studio: an interactive, browser-based simulator for learning federated learning, its attacks, defenses and privacy protections. No installation needed.">
+  <meta name="author" content="Shahid Latif">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <!-- TensorFlow.js and its WebGPU backend, loaded from a public CDN (no install needed) -->
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgpu@4.22.0/dist/tf-backend-webgpu.min.js"></script>
@@ -12,9 +15,16 @@
     :root { --ink:#1d2433; --muted:#5b6475; --line:#d9dde5; --bg:#f6f7f9; --accent:#2f6fde; --ok:#1e8a4c; --bad:#c23b3b; }
     * { box-sizing: border-box; }
     body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
-    header { padding:18px 24px; background:#fff; border-bottom:1px solid var(--line); }
-    header h1 { margin:0; font-size:20px; }
-    header p { margin:4px 0 0; color:var(--muted); }
+    header { background:#fff; border-bottom:1px solid var(--line); }
+    .brand { display:flex; align-items:center; gap:28px; padding:16px 24px; max-width:1300px; flex-wrap:wrap; }
+    .brand img { height:96px; width:auto; display:block; }
+    .brand-text { flex:1 1 420px; min-width:260px; }
+    .brand-text h1 { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+    .brand-text .tagline { margin:0 0 6px; font-size:16px; color:var(--ink); }
+    .brand-text .byline { margin:0; font-size:14px; color:var(--muted); }
+    .brand-text .byline b { color:var(--ink); font-weight:600; }
+    .brand-text .byline a { margin-left:10px; }
+    @media (max-width: 700px) { .brand img { height:60px; } .brand { gap:12px; } }
     main { display:grid; grid-template-columns: 300px 1fr; gap:16px; padding:16px 24px; max-width:1300px; }
     @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
     section { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
@@ -63,8 +73,14 @@
 </head>
 <body>
 <header>
-  <h1>FedSim Studio v0.5 — Can the server see your data?</h1>
-  <p>Five labs in one page: the FL workflow, client drift, attacks and defenses, differential privacy, and now a server that tries to rebuild clients' images from their updates. Everything runs on this computer, with simulated clients only. <a href="tests.html">Run the self-tests</a></p>
+  <div class="brand">
+    <img src="fedsim-studio-logo.png" alt="FedSim Studio – Federated Learning Simulator" width="1200" height="313">
+    <div class="brand-text">
+      <h1>FedSim Studio – Federated Learning Simulator</h1>
+      <p class="tagline">An interactive lab for learning federated learning: build a federation of clients, train it, attack it, and protect it with privacy and security defenses. Everything runs in your browser, on simulated clients.</p>
+      <p class="byline">Developed by: <b>Shahid Latif</b> <a href="tests.html">Self-tests</a></p>
+    </div>
+  </div>
 </header>
 
 <main>
